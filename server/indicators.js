@@ -5,11 +5,41 @@
 const BINANCE_BASE = "https://api.binance.com";
 
 // ─── Binance Data Fetchers ───
+// Short-lived cache + request de-duplication: many dashboard users and the bot
+// asking for the same candles share one Binance request, which keeps us well
+// under Binance's rate limits. Every request has a timeout so nothing hangs.
+
+const cache = new Map(); // url -> { expires, promise }
+const MAX_CACHE_ENTRIES = 500;
+
+async function binanceGet(path, ttlMs, label) {
+  const url = BINANCE_BASE + path;
+  const hit = cache.get(url);
+  if (hit && hit.expires > Date.now()) return hit.promise;
+
+  const promise = (async () => {
+    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(`Binance ${label}: ${res.status}${body.msg ? " " + body.msg : ""}`);
+    }
+    return res.json();
+  })();
+  cache.set(url, { expires: Date.now() + ttlMs, promise });
+  promise.catch(() => cache.delete(url)); // never cache failures
+
+  if (cache.size > MAX_CACHE_ENTRIES) {
+    const now = Date.now();
+    for (const [key, entry] of cache) if (entry.expires <= now) cache.delete(key);
+  }
+  return promise;
+}
+
+// Shorter timeframes change faster, so cache them for less time
+const KLINE_TTL = { "1m": 5_000, "5m": 15_000, "15m": 30_000 };
 
 export async function fetchAllPrices() {
-  const res = await fetch(`${BINANCE_BASE}/api/v3/ticker/price`);
-  if (!res.ok) throw new Error(`Binance prices: ${res.status}`);
-  const data = await res.json();
+  const data = await binanceGet("/api/v3/ticker/price", 3_000, "prices");
   const map = {};
   for (const item of data) {
     map[item.symbol] = parseFloat(item.price);
@@ -18,12 +48,8 @@ export async function fetchAllPrices() {
 }
 
 export async function fetchTickerStats(symbol) {
-  const url = symbol
-    ? `${BINANCE_BASE}/api/v3/ticker/24hr?symbol=${symbol}`
-    : `${BINANCE_BASE}/api/v3/ticker/24hr`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Binance ticker: ${res.status}`);
-  const data = await res.json();
+  const path = symbol ? `/api/v3/ticker/24hr?symbol=${encodeURIComponent(symbol)}` : "/api/v3/ticker/24hr";
+  const data = await binanceGet(path, 10_000, "ticker");
   const arr = Array.isArray(data) ? data : [data];
   return arr.map(t => ({
     symbol: t.symbol,
@@ -40,11 +66,8 @@ export async function fetchTickerStats(symbol) {
 }
 
 export async function fetchKlines(symbol, interval, limit = 200) {
-  const res = await fetch(
-    `${BINANCE_BASE}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`
-  );
-  if (!res.ok) throw new Error(`Binance klines ${symbol} ${interval}: ${res.status}`);
-  const data = await res.json();
+  const path = `/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`;
+  const data = await binanceGet(path, KLINE_TTL[interval] ?? 60_000, `klines ${symbol} ${interval}`);
   return data.map(k => ({
     time: k[0],
     open: parseFloat(k[1]),
@@ -60,13 +83,13 @@ export async function fetchKlines(symbol, interval, limit = 200) {
 
 // ─── Core Math Helpers ───
 
-function sma(values, period) {
+export function sma(values, period) {
   if (values.length < period) return null;
   const slice = values.slice(-period);
   return slice.reduce((s, v) => s + v, 0) / period;
 }
 
-function ema(values, period) {
+export function ema(values, period) {
   if (values.length < period) return null;
   const k = 2 / (period + 1);
   let e = sma(values.slice(0, period), period);
@@ -76,7 +99,7 @@ function ema(values, period) {
   return e;
 }
 
-function emaArray(values, period) {
+export function emaArray(values, period) {
   if (values.length < period) return [];
   const k = 2 / (period + 1);
   const result = [];
@@ -99,8 +122,14 @@ function stdDev(values, period) {
 
 // ─── Technical Indicator Calculations ───
 
-function calcRSI(closes, period = 14) {
-  if (closes.length < period + 1) return { value: null, values: [] };
+// Wilder's RSI: first value from simple averages, then Wilder smoothing
+function rsiFromAverages(avgGain, avgLoss) {
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+export function calcRSI(closes, period = 14) {
+  if (closes.length < period + 1) return { value: null, values: [], status: "UNKNOWN" };
   const gains = [];
   const losses = [];
   for (let i = 1; i < closes.length; i++) {
@@ -111,27 +140,23 @@ function calcRSI(closes, period = 14) {
 
   let avgGain = gains.slice(0, period).reduce((s, v) => s + v, 0) / period;
   let avgLoss = losses.slice(0, period).reduce((s, v) => s + v, 0) / period;
-  const rsiValues = [];
+  const rsiValues = [rsiFromAverages(avgGain, avgLoss)];
 
   for (let i = period; i < gains.length; i++) {
     avgGain = (avgGain * (period - 1) + gains[i]) / period;
     avgLoss = (avgLoss * (period - 1) + losses[i]) / period;
-    const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-    rsiValues.push(100 - 100 / (1 + rs));
+    rsiValues.push(rsiFromAverages(avgGain, avgLoss));
   }
 
+  const value = rsiValues[rsiValues.length - 1];
   return {
-    value: rsiValues.length > 0 ? rsiValues[rsiValues.length - 1] : null,
+    value,
     values: rsiValues,
-    status: rsiValues.length > 0
-      ? rsiValues[rsiValues.length - 1] > 70 ? "OVERBOUGHT"
-        : rsiValues[rsiValues.length - 1] < 30 ? "OVERSOLD"
-        : "NEUTRAL"
-      : "UNKNOWN",
+    status: value > 70 ? "OVERBOUGHT" : value < 30 ? "OVERSOLD" : "NEUTRAL",
   };
 }
 
-function calcMACD(closes, fast = 12, slow = 26, signal = 9) {
+export function calcMACD(closes, fast = 12, slow = 26, signal = 9) {
   if (closes.length < slow + signal) return { macd: null, signal: null, histogram: null, crossover: "NONE" };
   const fastEma = emaArray(closes, fast);
   const slowEma = emaArray(closes, slow);
@@ -169,7 +194,7 @@ function calcMACD(closes, fast = 12, slow = 26, signal = 9) {
   };
 }
 
-function calcEMAs(closes) {
+export function calcEMAs(closes) {
   return {
     ema9: ema(closes, 9),
     ema20: ema(closes, 20),
@@ -178,7 +203,7 @@ function calcEMAs(closes) {
   };
 }
 
-function calcBollingerBands(closes, period = 20, mult = 2) {
+export function calcBollingerBands(closes, period = 20, mult = 2) {
   if (closes.length < period) return { upper: null, middle: null, lower: null, width: null, position: null };
   const middle = sma(closes, period);
   const sd = stdDev(closes, period);
@@ -186,12 +211,13 @@ function calcBollingerBands(closes, period = 20, mult = 2) {
   const lower = middle - mult * sd;
   const currentPrice = closes[closes.length - 1];
   const width = ((upper - lower) / middle) * 100;
-  const position = ((currentPrice - lower) / (upper - lower)) * 100;
+  // Flat price → zero-width bands; treat price as sitting in the middle
+  const position = upper === lower ? 50 : ((currentPrice - lower) / (upper - lower)) * 100;
 
   return { upper, middle, lower, width, position: Math.min(100, Math.max(0, position)) };
 }
 
-function calcATR(klines, period = 14) {
+export function calcATR(klines, period = 14) {
   if (klines.length < period + 1) return { value: null, percent: null };
   const trs = [];
   for (let i = 1; i < klines.length; i++) {
@@ -208,7 +234,7 @@ function calcATR(klines, period = 14) {
   return { value: atr, percent: (atr / lastPrice) * 100 };
 }
 
-function calcVolume(klines, period = 20) {
+export function calcVolume(klines, period = 20) {
   const volumes = klines.map(k => k.volume);
   const avgVol = sma(volumes, period);
   const currentVol = volumes[volumes.length - 1];
@@ -221,7 +247,7 @@ function calcVolume(klines, period = 20) {
   };
 }
 
-function calcSupportResistance(klines, lookback = 50) {
+export function calcSupportResistance(klines, lookback = 50) {
   const recent = klines.slice(-lookback);
   const highs = recent.map(k => k.high).sort((a, b) => b - a);
   const lows = recent.map(k => k.low).sort((a, b) => a - b);
@@ -246,11 +272,13 @@ function calcSupportResistance(klines, lookback = 50) {
       clusters.push({ level: sum / count, strength: count });
       used.add(i);
     }
-    return clusters.sort((a, b) => b.strength - a.strength).slice(0, 5);
+    return clusters;
   }
 
-  const resistanceLevels = cluster(highs).filter(l => l.level > currentPrice);
-  const supportLevels = cluster(lows).filter(l => l.level < currentPrice);
+  // Sorted by distance from price, so [0] really is the nearest level
+  const byDistance = (a, b) => Math.abs(a.level - currentPrice) - Math.abs(b.level - currentPrice);
+  const resistanceLevels = cluster(highs).filter(l => l.level > currentPrice).sort(byDistance).slice(0, 5);
+  const supportLevels = cluster(lows).filter(l => l.level < currentPrice).sort(byDistance).slice(0, 5);
 
   return {
     resistance: resistanceLevels.map(l => l.level),
@@ -260,7 +288,7 @@ function calcSupportResistance(klines, lookback = 50) {
   };
 }
 
-function calcTrend(closes, emas) {
+export function calcTrend(closes, emas) {
   const price = closes[closes.length - 1];
   const { ema9, ema20, ema50, ema200 } = emas;
 

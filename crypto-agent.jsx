@@ -130,7 +130,7 @@ export default function CryptoAgent() {
       setIndLoading(true);
       try {
         const interval = BINANCE_TF[tf];
-        const res = await fetch(`${API_BASE}/indicators/${selected.symbol}?interval=${interval}&limit=200`);
+        const res = await fetch(`${API_BASE}/indicators/${selected.symbol}?interval=${interval}&limit=500`);
         const data = await res.json();
         if (!cancelled) setIndicators(data);
       } catch (err) {
@@ -221,6 +221,7 @@ export default function CryptoAgent() {
           {lastUpdate && <span>Updated: {lastUpdate}</span>}
           <span>{clock}</span>
           <span>BINANCE</span>
+          <a href="#/bot" style={{ color: "#00f5a0", textDecoration: "none", border: "1px solid rgba(0,245,160,0.4)", borderRadius: 4, padding: "4px 10px", letterSpacing: 1.5, fontWeight: 700 }}>🤖 BOT</a>
         </div>
       </div>
 
