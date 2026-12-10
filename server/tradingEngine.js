@@ -2,7 +2,30 @@
 // Trading Signal Engine — Real TA + LLM-powered analysis
 // ═══════════════════════════════════════════════════════════════
 
-const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
+import Anthropic from "@anthropic-ai/sdk";
+import { z } from "zod";
+import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+
+const MODEL = process.env.ANTHROPIC_MODEL || "claude-opus-5-5";
+const EFFORT = process.env.ANTHROPIC_EFFORT || "medium";
+
+// The response shape is enforced by the API (structured outputs), so it always parses.
+const SignalSchema = z.object({
+  signal: z.enum(["BUY", "SELL", "HOLD"]),
+  confidence: z.number().describe("0-100, per the confidence scoring rules"),
+  entry: z.number(),
+  stopLoss: z.number(),
+  takeProfit: z.number(),
+  reason: z.string().describe("3-4 sentences citing exact indicator values and which rules triggered the signal"),
+  warning: z.string().describe("One sentence about the primary risk"),
+});
+
+let client = null;
+function getClient() {
+  // The SDK reads ANTHROPIC_API_KEY (or an `ant auth login` profile) from the environment
+  if (!client) client = new Anthropic({ timeout: 60_000, maxRetries: 2 });
+  return client;
+}
 
 function buildSystemPrompt() {
   return `You are a professional crypto trading analyst with 15+ years of experience. You manage a $50M institutional crypto fund. You MUST follow these strict trading rules:
@@ -65,18 +88,11 @@ Calculate confidence based on how many signals align:
 - If daily trend is bearish but 1m shows buy signal, reduce confidence by 20%
 - Perfect alignment (daily + 4h + entry TF) = add 10% confidence
 
-## OUTPUT FORMAT
-Respond ONLY with valid JSON. No markdown, no explanation outside JSON:
-{
-  "signal": "BUY" | "SELL" | "HOLD",
-  "confidence": <number 0-100>,
-  "entry": <exact price number>,
-  "stopLoss": <exact price number>,
-  "takeProfit": <exact price number>,
-  "riskReward": "1:X.X",
-  "reason": "3-4 sentences citing specific indicator values and which rules triggered this signal. Be precise — mention exact RSI value, MACD crossover status, EMA alignment, BB position, volume ratio. Explain the confluence.",
-  "warning": "One sentence about the primary risk."
-}`;
+## OUTPUT
+- entry is the current price.
+- For BUY: stopLoss below entry, takeProfit above. For SELL: the reverse.
+- For HOLD: still give the levels you would watch.
+- In reason, be precise: mention the exact RSI value, MACD crossover status, EMA alignment, BB position and volume ratio, and explain the confluence.`;
 }
 
 function buildAnalysisPrompt(data) {
@@ -88,7 +104,7 @@ function buildAnalysisPrompt(data) {
 
   // Recent candles summary
   const recentCandles = klines.slice(-5).map(k =>
-    `  O:${k.open.toFixed(2)} H:${k.high.toFixed(2)} L:${k.low.toFixed(2)} C:${k.close.toFixed(2)} Vol:${k.volume.toFixed(1)}`
+    `  O:${roundPrice(k.open)} H:${roundPrice(k.high)} L:${roundPrice(k.low)} C:${roundPrice(k.close)} Vol:${k.volume.toFixed(1)}`
   ).join("\n");
 
   return `Analyze this REAL market data for ${name} (${full}) and generate a trading signal.
@@ -145,47 +161,69 @@ Now analyze all data above and generate the trading signal. Follow ALL trading r
 }
 
 export async function generateSignal(data) {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-
-  if (!apiKey || apiKey === "your-api-key-here") {
-    // Fallback: rule-based signal using real indicators
+  const key = process.env.ANTHROPIC_API_KEY;
+  if ((!key || key === "your-api-key-here") && !process.env.ANTHROPIC_AUTH_TOKEN) {
+    // No credentials: rule-based signal using real indicators
     return generateRuleBasedSignal(data);
   }
 
-  const systemPrompt = buildSystemPrompt();
-  const userPrompt = buildAnalysisPrompt(data);
-
-  const res = await fetch(ANTHROPIC_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: "claude-sonnet-4-20250514",
-      max_tokens: 1200,
-      system: systemPrompt,
-      messages: [{ role: "user", content: userPrompt }],
-    }),
+  const response = await getClient().beta.messages.parse({
+    model: MODEL,
+    max_tokens: 16000,
+    output_config: { effort: EFFORT, format: betaZodOutputFormat(SignalSchema) },
+    // If the model declines, the API re-runs the request on a fallback model in the same call
+    betas: ["server-side-fallback-2026-07-01"],
+    fallbacks: "default",
+    system: buildSystemPrompt(),
+    messages: [{ role: "user", content: buildAnalysisPrompt(data) }],
   });
 
-  const result = await res.json();
-  if (result.error) throw new Error(result.error.message);
+  if (response.stop_reason === "refusal") throw new Error("AI declined to analyse this request");
+  if (response.stop_reason === "max_tokens") throw new Error("AI response was cut off");
+  const ai = response.parsed_output;
+  if (!ai) throw new Error("AI response did not match the signal schema");
 
-  const text = result.content?.[0]?.text || "";
-  if (!text) throw new Error("Empty AI response");
+  return finalizeSignal(ai, data.currentPrice, "ai");
+}
 
-  try {
-    return JSON.parse(text.replace(/```json|```/g, "").trim());
-  } catch {
-    throw new Error("Failed to parse AI response");
+/**
+ * Sanity-checks levels from any engine: a BUY/SELL whose stop and target are on the
+ * wrong side of entry becomes HOLD, and reward:risk is computed rather than trusted.
+ */
+function finalizeSignal(sig, currentPrice, engine) {
+  const entry = sig.entry > 0 ? sig.entry : currentPrice;
+  let { signal, stopLoss, takeProfit } = sig;
+  let warning = sig.warning;
+  const valid =
+    (signal === "BUY" && stopLoss < entry && takeProfit > entry) ||
+    (signal === "SELL" && stopLoss > entry && takeProfit < entry);
+  if (signal !== "HOLD" && !valid) {
+    warning = `Downgraded from ${signal} to HOLD: stop/target were on the wrong side of entry.`;
+    signal = "HOLD";
   }
+  const risk = Math.abs(entry - stopLoss);
+  const rr = risk > 0 ? Math.abs(takeProfit - entry) / risk : 0;
+  return {
+    signal,
+    confidence: Math.round(Math.min(100, Math.max(0, sig.confidence))),
+    entry: roundPrice(entry),
+    stopLoss: roundPrice(stopLoss),
+    takeProfit: roundPrice(takeProfit),
+    riskReward: `1:${rr.toFixed(1)}`,
+    reason: sig.reason,
+    warning,
+    engine,
+  };
 }
 
 // ─── Rule-Based Signal Engine (uses real indicators, no LLM) ───
 
-function generateRuleBasedSignal(data) {
+// Keep ~6 significant digits so cheap coins (e.g. $0.50) don't collapse to 2 decimals
+function roundPrice(price) {
+  return Number(price.toPrecision(6));
+}
+
+export function generateRuleBasedSignal(data) {
   const { currentPrice, indicators: ind, htfIndicators: htf, dailyIndicators: daily, mode, ticker } = data;
 
   let score = 0; // positive = bullish, negative = bearish
@@ -292,9 +330,9 @@ function generateRuleBasedSignal(data) {
   return {
     signal,
     confidence: Math.round(confidence),
-    entry: parseFloat(currentPrice.toFixed(2)),
-    stopLoss: parseFloat(stopLoss.toFixed(2)),
-    takeProfit: parseFloat(takeProfit.toFixed(2)),
+    entry: roundPrice(currentPrice),
+    stopLoss: roundPrice(stopLoss),
+    takeProfit: roundPrice(takeProfit),
     riskReward: `1:${rr}`,
     reason: topReasons,
     warning,

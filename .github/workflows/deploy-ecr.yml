@@ -9,7 +9,12 @@ on:
 env:
   AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
   ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'crypto-agent' }}
+  ECS_CLUSTER: ${{ vars.ECS_CLUSTER || 'crypto-agent-cluster' }}
+  ECS_SERVICE: ${{ vars.ECS_SERVICE || 'crypto-agent-service' }}
+  ECS_TASK_FAMILY: ${{ vars.ECS_TASK_FAMILY || 'crypto-agent' }}
+  CONTAINER_NAME: ${{ vars.CONTAINER_NAME || 'crypto-agent' }}
   AWS_ROLE_TO_ASSUME: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 permissions:
   contents: read
@@ -21,18 +26,31 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      # Don't build or deploy anything if the tests fail
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
 
       - name: Configure AWS credentials with OIDC
         if: env.AWS_ROLE_TO_ASSUME != ''
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-region: ${{ env.AWS_REGION }}
           role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
 
       - name: Configure AWS credentials with access keys
         if: env.AWS_ROLE_TO_ASSUME == ''
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-region: ${{ env.AWS_REGION }}
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -54,11 +72,11 @@ jobs:
             --image-scanning-configuration scanOnPush=true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
           tags: |
@@ -67,7 +85,8 @@ jobs:
             type=ref,event=branch
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+        id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -76,3 +95,43 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # ── ECS Deploy ──────────────────────────────────────────────────────────
+      # Requires Terraform to have been applied first so the ECS task definition
+      # already exists in AWS. Skipped gracefully on first push.
+
+      - name: Download current ECS task definition
+        id: get-task-def
+        run: |
+          if aws ecs describe-task-definition \
+               --task-definition "$ECS_TASK_FAMILY" \
+               --region "$AWS_REGION" >/dev/null 2>&1; then
+            aws ecs describe-task-definition \
+              --task-definition "$ECS_TASK_FAMILY" \
+              --query taskDefinition \
+              --output json > task-definition.json
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ECS task definition '$ECS_TASK_FAMILY' not found."
+            echo "::warning::Run 'terraform apply' in the terraform/ directory first."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Render new image into task definition
+        id: task-def
+        if: steps.get-task-def.outputs.exists == 'true'
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          # Use the immutable SHA digest — never re-deploys a stale :latest tag
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}@${{ steps.build.outputs.digest }}
+
+      - name: Deploy to ECS and wait for stability
+        if: steps.get-task-def.outputs.exists == 'true'
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true

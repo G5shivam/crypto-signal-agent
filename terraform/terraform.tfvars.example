@@ -1,0 +1,14 @@
+# Copy this file to terraform.tfvars and fill in your values.
+# Never commit terraform.tfvars to version control.
+
+aws_region         = "us-east-1"
+project_name       = "crypto-agent"
+environment        = "production"
+app_port           = 3001
+container_cpu      = 512
+container_memory   = 1024
+task_desired_count = 1
+
+# Provide the Anthropic API key via an environment variable instead of this file:
+#   export TF_VAR_anthropic_api_key="sk-ant-..."
+# anthropic_api_key = ""
