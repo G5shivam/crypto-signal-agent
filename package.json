@@ -7,15 +7,20 @@
     "dev": "concurrently \"node server/index.js\" \"vite\"",
     "server": "node server/index.js",
     "client": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "test": "node --test",
+    "backtest": "node server/backtest/cli.js",
+    "train": "node server/research/train.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0",
     "@vitejs/plugin-react": "^6.0.1",
     "concurrently": "^9.0.0",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
-    "vite": "^8.0.3"
+    "vite": "^8.0.3",
+    "zod": "^4.6.7"
   }
 }

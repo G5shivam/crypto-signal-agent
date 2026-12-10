@@ -10,3 +10,4 @@ Dockerfile
 dist
 coverage
 .vscode
+data
