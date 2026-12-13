@@ -1,12 +1,19 @@
 // ═══════════════════════════════════════════════════════════════
-// Research simulator for the trend strategy.
+// Research simulator. Runs the trend strategy by default; other strategies
+// (short, range) plug in through opts.strategy.
 //
 // Same realism rules as the bot backtester:
 //   • signal on a closed candle → fill at the NEXT candle's open
 //   • 0.1% fee per side + slippage on every fill
-//   • inside a candle the low is checked before the high (worst case)
-//   • a candle that opens below the stop fills at the open (gap risk)
+//   • inside a candle the worst order is assumed: for a long the low comes
+//     before the high, for a short the high comes before the low
+//   • a candle that opens beyond the stop fills at the open (gap risk)
 //   • trailing stop only uses data from closed candles
+//   • shorts are futures at 1×: the cash behind a position always covers its
+//     full size, and real funding payments are booked while it is open
+//
+// A strategy is { defaults, entryAction, evaluate(i, f, d, btc, p), open(f, j, signal, p, costs),
+// step(pos, f, j, d, p, costs) → { price, reason } | null, r?(pos, exitPrice, costs) }.
 // ═══════════════════════════════════════════════════════════════
 
 import { evaluate, trailStop, DEFAULT_PARAMS } from "../strategy/trendStrategy.js";
@@ -70,6 +77,9 @@ function rMultiple(pos, exitPrice, costs) {
   return pos.partial ? pos.partial.frac * r(pos.partial.price) + (1 - pos.partial.frac) * r(exitPrice) : r(exitPrice);
 }
 
+/** The trend (long) strategy v1–v3 use, expressed as a pluggable strategy. */
+const TREND_LONG = { kind: "trend", defaults: DEFAULT_PARAMS, entryAction: "BUY", evaluate, open: openPos, step: stepPos, r: rMultiple };
+
 /**
  * Every trade the strategy would take on one coin, one at a time, ignoring
  * capital limits. These are the training examples for the model.
@@ -104,11 +114,15 @@ export function generateCandidates(symbol, f, d, btc, params = DEFAULT_PARAMS, c
 /**
  * Full portfolio simulation across coins with the bot's risk rules.
  * opts: { from, to, model, threshold, riskPct, maxOpen, maxPositionPct, maxDailyLossPct, startingBalance, minOrder,
- *         eligible(symbol, t) → may this coin be BOUGHT at time t (point-in-time universe); exits always run }
+ *         eligible(symbol, t) → may this coin be ENTERED at time t (point-in-time universe); exits always run,
+ *         strategy → see the top of this file (default: trend long),
+ *         funding(symbol, fromT, toT) → sum of funding rates charged in [fromT, toT] (shorts only) }
  */
-export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {}, costs = COSTS) {
-  const p = { ...DEFAULT_PARAMS, ...params };
+export function simulatePortfolio(data, btc, params = {}, opts = {}, costs = COSTS) {
   const o = { riskPct: 1, maxOpen: 4, maxPositionPct: 25, maxDailyLossPct: 3, startingBalance: 10_000, minOrder: 10, ...opts };
+  const strat = o.strategy ?? TREND_LONG;
+  const rOf = strat.r ?? rMultiple;
+  const p = { ...strat.defaults, ...params };
   const symbols = Object.keys(data);
 
   // Timeline: every 4H close time inside the window, mapped to each coin's candle index
@@ -127,15 +141,18 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
   const trades = [], curve = [];
   let day = null, dayStart = cash, halted = false, barsInMarket = 0;
 
-  const equity = () => cash + Object.entries(positions).reduce((s, [sym, ps]) => s + ps.qty * lastClose[sym], 0);
+  // What a position is worth at a price. A short holds its cash and gains as price falls.
+  const value = (ps, price) => (ps.side < 0 ? ps.qty * (2 * ps.fill - price) : ps.qty * price);
+  const equity = () => cash + Object.entries(positions).reduce((s, [sym, ps]) => s + value(ps, lastClose[sym]), 0);
   const close = (sym, exit, t) => {
     const ps = positions[sym];
-    const proceeds = ps.qty * exit.price * (1 - costs.fee);
+    const proceeds = ps.side < 0 ? value(ps, exit.price) - ps.qty * exit.price * costs.fee : ps.qty * exit.price * (1 - costs.fee);
     cash += proceeds;
-    const pnl = proceeds + (ps.partialProceeds || 0) - ps.quoteSpent;
+    const pnl = proceeds + (ps.partialProceeds || 0) + (ps.fundingCash || 0) - ps.quoteSpent;
     trades.push({
-      symbol: sym, setup: ps.setup, prob: ps.prob, openedAt: ps.t, closedAt: t,
-      entryPrice: ps.fill, exitPrice: exit.price, pnl, rMultiple: rMultiple(ps, exit.price, costs), exitReason: exit.reason,
+      symbol: sym, side: ps.side < 0 ? "SHORT" : "LONG", setup: ps.setup, prob: ps.prob, openedAt: ps.t, closedAt: t,
+      entryPrice: ps.fill, exitPrice: exit.price, pnl, rMultiple: rOf(ps, exit.price, costs), exitReason: exit.reason,
+      ...(ps.side < 0 ? { funding: ps.fundingCash || 0 } : {}),
     });
     delete positions[sym];
   };
@@ -149,9 +166,9 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
       if (pending[s]) {
         const sig = pending[s];
         delete pending[s];
-        const ps = openPos(f, j, sig, p, costs);
+        const ps = strat.open(f, j, sig, p, costs);
         const eq = equity();
-        const stopPct = (ps.fill - ps.stop) / ps.fill;
+        const stopPct = Math.abs(ps.fill - ps.stop) / ps.fill;
         const size = Math.min((eq * o.riskPct) / 100 / stopPct, (eq * o.maxPositionPct) / 100, cash * 0.98);
         if (size >= o.minOrder && stopPct > 0) {
           cash -= size;
@@ -160,7 +177,17 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
       }
       if (positions[s]) {
         const ps = positions[s];
-        const exit = stepPos(ps, f, j, data[s].d, p, costs);
+        if (ps.side < 0 && o.funding && j > ps.entryIdx) {
+          // Funding charged during this candle: a short receives it when the rate is positive, pays when negative
+          const rate = o.funding(s, f.candles[j].time, f.candles[j].closeTime);
+          if (rate) {
+            const perUnit = f.candles[j].open * rate;
+            ps.fundingPerUnit += perUnit;
+            ps.fundingCash = (ps.fundingCash || 0) + ps.qty * perUnit;
+            cash += ps.qty * perUnit;
+          }
+        }
+        const exit = strat.step(ps, f, j, data[s].d, p, costs);
         if (ps.partial && ps.partialProceeds === undefined) {
           // Book the partial sale: the rest of the position keeps running
           const soldQty = ps.qty * ps.partial.frac;
@@ -188,13 +215,14 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
       const j = idx[s].get(t);
       if (j === undefined || positions[s] || pending[s] || j + 1 >= data[s].f.candles.length) continue;
       if (o.eligible && !o.eligible(s, t)) continue;
-      const sig = evaluate(j, data[s].f, data[s].d, btc, p);
-      if (sig.action !== "BUY") continue;
+      const sig = strat.evaluate(j, data[s].f, data[s].d, btc, p);
+      if (sig.action !== strat.entryAction) continue;
       sig.prob = o.model ? predict(o.model, sig.features) : null;
       if (o.model && sig.prob < o.threshold) continue;
       signals.push([s, sig]);
     }
-    signals.sort((a, b) => (b[1].prob ?? b[1].features[0]) - (a[1].prob ?? a[1].features[0]));
+    const rank = sig => sig.rank ?? sig.prob ?? sig.features[0];
+    signals.sort((a, b) => rank(b[1]) - rank(a[1]));
     for (const [s, sig] of signals) {
       if (Object.keys(positions).length + Object.keys(pending).length >= o.maxOpen) break;
       pending[s] = sig;
@@ -203,7 +231,7 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
 
   // Close anything still open at the end of the window
   const tEnd = timeline.at(-1);
-  for (const s of Object.keys(positions)) close(s, { price: lastClose[s] * (1 - costs.slippage), reason: "END_OF_PERIOD" }, tEnd);
+  for (const s of Object.keys(positions)) close(s, { price: lastClose[s] * (1 + (positions[s].side < 0 ? 1 : -1) * costs.slippage), reason: "END_OF_PERIOD" }, tEnd);
   // The last equity point must include the exit costs of those final closes
   if (curve.length) curve[curve.length - 1] = { t: tEnd, equity: cash };
 

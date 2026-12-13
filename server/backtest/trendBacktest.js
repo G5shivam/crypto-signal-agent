@@ -1,5 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
-// Backtest for the trend strategy (trend v3 by default), the strategy the bot runs by default.
+// Backtest for a trained model: the trend strategy (trend v3 by default, what the
+// bot runs) or one of the candidate strategies (short, range), chosen by the
+// model file's "strategy" field.
 //
 // It reuses the research simulator (server/research/simulate.js) and the
 // trained model (models/trend-v3.json, or TREND_MODEL_FILE), so the result matches what
@@ -19,6 +21,12 @@ import { loadTrendModel, universeFor } from "../strategy/model.js";
 import { loadBotConfig } from "../bot/tradingBot.js";
 import { simulatePortfolio, COSTS } from "../research/simulate.js";
 import { tradeStats, splitHalves } from "./backtest.js";
+import { SHORT_STRATEGY } from "../strategy/shortStrategy.js";
+import { RANGE_STRATEGY } from "../strategy/rangeStrategy.js";
+import { loadFundingIndex } from "../research/funding.js";
+
+// Strategies other than the default trend strategy, by the model file's "strategy" field
+const STRATEGIES = { short: SHORT_STRATEGY, range: RANGE_STRATEGY };
 
 const H4 = 4 * 3_600_000;
 const D1 = 86_400_000;
@@ -35,11 +43,12 @@ const WARMUP_1D = 600 * D1;
  * @param {object} [opts.model]      defaults to models/trend-v3.json (or TREND_MODEL_FILE)
  * @param {number} [opts.end]        defaults to now
  * @param {Function} [opts.loadHistory] (symbol, interval, from, to) → candles; injectable for tests
+ * @param {Function} [opts.loadFunding] (symbol, {end}) → {rows}; funding history for short models, injectable for tests
  * @param {(msg: string) => void} [opts.onProgress]
  */
 export async function runTrendBacktest({
   symbols, days, from: fromOpt, env = process.env, model = loadTrendModel(), end = Date.now(),
-  loadHistory = defaultLoadHistory, onProgress = () => {},
+  loadHistory = defaultLoadHistory, loadFunding, onProgress = () => {},
 }) {
   if (!model) throw new Error("No trained trend model found (models/trend-v3.json). Run `npm run train` first.");
   const from = fromOpt ?? end - days * D1;
@@ -56,7 +65,8 @@ export async function runTrendBacktest({
   const eligible = (symbol, t) => listByYear.get(new Date(t).getUTCFullYear())?.has(symbol) ?? false;
 
   const config = loadBotConfig({ ...env, BOT_STRATEGY: "trend", BOT_MODE: "paper" });
-  const params = { ...DEFAULT_PARAMS, ...(model.params || {}) };
+  const strategy = STRATEGIES[model.strategy] ?? null;
+  const params = { ...(strategy?.defaults ?? DEFAULT_PARAMS), ...(model.params || {}) };
   const isSet = key => env[key] !== undefined && env[key] !== "";
 
   const data = {};
@@ -75,8 +85,18 @@ export async function runTrendBacktest({
   traded = traded.filter(s => data[s]);
   if (!traded.length) throw new Error("No coin in the universe has enough history for this window");
 
+  // Shorts need a perpetual contract to exist, and pay or receive its funding
+  let entryAllowed = eligible, funding = null;
+  if (model.strategy === "short") {
+    const idx = await loadFundingIndex(traded, { end, onProgress, ...(loadFunding ? { load: loadFunding } : {}) });
+    entryAllowed = (symbol, t) => eligible(symbol, t) && idx.hasPerp(symbol, t);
+    funding = idx.sum;
+  }
+
   const opts = {
-    from, to: end, eligible,
+    from, to: end, eligible: entryAllowed,
+    ...(strategy ? { strategy } : {}),
+    ...(funding ? { funding } : {}),
     // Same defaults as the bot: the model's tested settings unless the env overrides them
     riskPct: isSet("BOT_RISK_PER_TRADE") ? config.riskPerTradePct : model.riskPct ?? config.riskPerTradePct,
     maxOpen: isSet("BOT_MAX_OPEN_POSITIONS") ? config.maxOpenPositions : model.maxOpen ?? config.maxOpenPositions,
@@ -97,7 +117,7 @@ export async function runTrendBacktest({
 
   return {
     settings: {
-      strategy: "trend", model: model.name, trainedAt: model.trainedAt,
+      strategy: model.strategy || "trend", model: model.name, trainedAt: model.trainedAt,
       symbols: traded, skippedSymbols: [...skipped, ...noHistory], timeframe: "4H", days: Math.round((end - from) / D1),
       universeByYear: model.universeByYear ? Object.fromEntries([...listByYear].map(([y, set]) => [y, [...set]])) : null,
       from: iso(from), to: iso(end),

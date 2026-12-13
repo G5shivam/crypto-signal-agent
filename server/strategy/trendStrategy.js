@@ -41,12 +41,13 @@ export const FEATURE_NAMES = [
   "ret20", "ret120", "dailyTrendPct", "dailyEma50Slope", "btcTrendPct", "isBreakout", "breakoutAtr",
 ];
 
-function dailyRegime(d, t) {
+export function dailyRegime(d, t) {
   const j = lastClosedAt(d.candles, t);
   if (j < 0 || d.ema200[j] === null || d.ema50[j] === null) return null;
   return {
     j,
     up: d.close[j] > d.ema200[j] && d.ema50[j] > d.ema200[j],
+    down: d.close[j] < d.ema200[j] && d.ema50[j] < d.ema200[j],
     above200: d.close[j] > d.ema200[j],
     trendPct: d.close[j] / d.ema200[j] - 1,
     ema50Slope: j >= 5 && d.ema50[j - 5] ? d.ema50[j] / d.ema50[j - 5] - 1 : 0,
