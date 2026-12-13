@@ -27,6 +27,12 @@ export const DEFAULT_PARAMS = {
   stopAtr: 2.0,
   trailAtr: 3.0,
   regimeExit: true,
+  // Optional rules, off by default (v1 was trained without them)
+  btcStrict: false,     // also require BTC's daily EMA50 > EMA200, not just price > EMA200
+  partialAtR: null,     // e.g. 1.5 → sell partialFrac at +1.5R, stop on the rest to break-even
+  partialFrac: 0.5,
+  timeStopBars: null,   // e.g. 30 → exit dead trades still below +timeStopMinR after 30 candles
+  timeStopMinR: 0.5,
 };
 
 /** Names of the model features, in order. All are scale-free so they work across coins. */
@@ -62,8 +68,9 @@ export function evaluate(i, f, d, btc, params = DEFAULT_PARAMS) {
   }
 
   const exit = p.regimeExit && !coin.above200;
-  if (!coin.up || !market.above200) {
-    return { action: exit ? "EXIT" : "NONE", reason: !market.above200 ? "BTC below daily EMA200" : "coin not in daily uptrend" };
+  const marketOk = p.btcStrict ? market.up : market.above200;
+  if (!coin.up || !marketOk) {
+    return { action: exit ? "EXIT" : "NONE", reason: !marketOk ? (p.btcStrict ? "BTC not in a daily uptrend" : "BTC below daily EMA200") : "coin not in daily uptrend" };
   }
 
   const c = f.close[i], atr = f.atr[i];
