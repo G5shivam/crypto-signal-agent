@@ -60,7 +60,9 @@ export async function analyzeTrend(symbol) {
       // The model's own threshold (chosen on validation data) replaces BOT_MIN_CONFIDENCE
       minConfidence: model?.useModelFilter ? Math.round(model.threshold * 100) : 0,
       reason: `${result.setup === "BREAKOUT" ? `Breakout above the ${params.breakoutLookback}-candle high` : "Pullback to EMA50 then EMA20 reclaim"} in a daily uptrend with BTC above its daily EMA200.` +
-        (prob === null ? " No trained model found — confidence unavailable." : ` Model win probability ${Math.round(prob * 100)}% (historical base rate ~35%).`),
+        (prob === null ? " No trained model found — confidence unavailable."
+          : model.useModelFilter ? ` Model win probability ${Math.round(prob * 100)}% (historical base rate ~${Math.round((model.metrics?.validation?.winRatePct ?? 35))}%).`
+          : ` Model score ${Math.round(prob * 100)}% is informational only: it showed no skill on validation data, so it does not filter trades.`),
       engine: model ? model.name : "trend-rules",
     };
   }

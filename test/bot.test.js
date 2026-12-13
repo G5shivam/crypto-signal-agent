@@ -40,7 +40,8 @@ class FakeBroker {
 
 function makeBot(envOverrides = {}, cash = 10_000) {
   const dir = mkdtempSync(join(tmpdir(), "bot-test-"));
-  const env = { BOT_MODE: "paper", BOT_STATE_FILE: join(dir, "state.json"), ...envOverrides };
+  // Fixed 1% risk so these tests do not depend on the trained model file on disk
+  const env = { BOT_MODE: "paper", BOT_RISK_PER_TRADE: "1", BOT_STATE_FILE: join(dir, "state.json"), ...envOverrides };
   const bot = new TradingBot(loadBotConfig(env), env);
   bot.broker = new FakeBroker(cash);
   return bot;

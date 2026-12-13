@@ -1,6 +1,6 @@
 {
   "name": "crypto-agent",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "private": true,
   "scripts": {
@@ -10,7 +10,9 @@
     "build": "vite build",
     "test": "node --test",
     "backtest": "node server/backtest/cli.js",
-    "train": "node server/research/train.js"
+    "train": "node server/research/train.js",
+    "paper": "node server/cli/paper.js",
+    "user:add": "node server/cli/user.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
@@ -18,6 +20,7 @@
     "concurrently": "^9.0.0",
     "cors": "^2.8.5",
     "express": "^5.1.0",
+    "lightweight-charts": "^5.4.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "vite": "^8.0.3",

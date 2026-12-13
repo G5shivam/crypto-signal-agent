@@ -1,12 +1,27 @@
 #!/usr/bin/env node
 // ═══════════════════════════════════════════════════════════════
-// Trains and evaluates trend strategy v1.   Usage: npm run train
+// Trains and evaluates trend strategy v3.   Usage: npm run train
 //
 // Discipline (decided before looking at any results):
-//   TRAIN       2019-01-01 → 2023-07-01   choose strategy variant, fit model
+//   TRAIN       2019-01-01 → 2023-07-01   choose strategy variant + risk per trade, fit model
 //   VALIDATION  2023-07-01 → 2025-01-01   check variant, choose model threshold
 //   TEST        2025-01-01 → today        evaluated ONCE, at the end, reported as-is
-// Writes models/trend-v1.json (used by the bot) and models/trend-v1-report.md.
+// Writes models/trend-v3.json (used by the bot) and models/trend-v3-report.md.
+//
+// v3 vs v2 (models/trend-v2-*, kept for comparison):
+//   • point-in-time universe: each year, the top 20 coins by the PREVIOUS year's
+//     Binance USDT volume (research/universe.js), delisted coins included. v1/v2
+//     used 10 of today's large caps, which is hindsight and gives few trades.
+//   • risk per trade AND max open positions chosen on train
+//   • results are also split into the original 10 coins vs coins the rules were never tuned on
+//
+// v2 vs v1:
+//   • wider grid: trailing stop 3.5–8 ATR (v1 stopped at 3.5, the edge of its grid)
+//     and initial stop 2–3 ATR
+//   • variant chosen by train SQN (consistency), not raw expectancy
+//   • risk per trade chosen on train so max drawdown stays under the PRD's 15%
+//   • other exit ideas (partial take-profit, time stop, stricter BTC filter...)
+//     are measured on train + validation and reported, but only adopted via the grid
 // ═══════════════════════════════════════════════════════════════
 
 import { writeFileSync, mkdirSync } from "fs";
@@ -15,8 +30,11 @@ import { computeFeatures } from "../strategy/features.js";
 import { DEFAULT_PARAMS, FEATURE_NAMES } from "../strategy/trendStrategy.js";
 import { trainLogistic, predict, auc, calibration } from "../strategy/model.js";
 import { generateCandidates, simulatePortfolio, portfolioStats, COSTS } from "./simulate.js";
+import { buildUniverse } from "./universe.js";
 
-const UNIVERSE = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "DOTUSDT", "LINKUSDT"];
+// The fixed list v1 and v2 traded. Kept only to report "coins the rules were tuned on" vs the rest.
+const ORIGINAL_10 = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "DOTUSDT", "LINKUSDT"];
+const TOP_N = 20;
 const D = s => Date.parse(s + "T00:00:00Z");
 const DATA_START = D("2018-01-01");
 const SPLITS = {
@@ -24,43 +42,91 @@ const SPLITS = {
   validation: [D("2023-07-01"), D("2025-01-01")],
   test: [D("2025-01-01"), Date.now()],
 };
+const NAME = "trend-v3";
 const PORTFOLIO = { riskPct: 1, maxOpen: 4, maxPositionPct: 25, maxDailyLossPct: 3, startingBalance: 10_000 };
+// Portfolio settings tried on train: the combination with the highest train CAGR
+// among those with train drawdown < MAX_DD wins
+const RISK_LEVELS = [1, 0.75, 0.5];  // % of equity per trade
+const MAX_OPEN_LEVELS = [4, 6, 8];
+const MAX_DD = 15;
+const MIN_TRAIN_TRADES = 150;
 const GRID = [];
 for (const breakoutLookback of [20, 55])
-  for (const trailAtr of [2.5, 3.5])
-    for (const usePullback of [true, false]) GRID.push({ ...DEFAULT_PARAMS, breakoutLookback, trailAtr, usePullback });
+  for (const trailAtr of [3.5, 4.5, 5.5, 6.5, 8])
+    for (const stopAtr of [2, 2.5, 3])
+      for (const usePullback of [true, false]) GRID.push({ ...DEFAULT_PARAMS, breakoutLookback, trailAtr, stopAtr, usePullback });
+// One-at-a-time changes to the chosen variant, reported for transparency (not used to choose)
+const IDEAS = [
+  ["partial take-profit: half at +1R, rest to break-even", { partialAtR: 1 }],
+  ["partial take-profit: half at +2R", { partialAtR: 2 }],
+  ["time stop: exit if < +0.5R after 30 candles (5 days)", { timeStopBars: 30 }],
+  ["BTC must be in a full daily uptrend (EMA50 > EMA200)", { btcStrict: true }],
+  ["stronger trend required (ADX ≥ 25)", { adxMin: 25 }],
+  ["more volume required (≥ 1.5× average)", { volMin: 1.5 }],
+];
 
 const f2 = n => (n === null || n === undefined || !Number.isFinite(n) ? "—" : n.toFixed(2));
 const f1 = n => (n === null || n === undefined || !Number.isFinite(n) ? "—" : n.toFixed(1));
 const day = t => new Date(t).toISOString().slice(0, 10);
 const log = (...a) => console.log(...a);
 
-// ─── Data ───
-log("Loading history (cached after the first run)...");
+// ─── Universe + data ───
+const universeByYear = await buildUniverse({ topN: TOP_N, fromYear: 2019, onProgress: log });
+log("Universe (top " + TOP_N + " by the previous year's volume):");
+for (const [y, list] of Object.entries(universeByYear)) log(`  ${y}: ${list.map(x => x.replace(/USDT$/, "")).join(" ")}`);
+const setByYear = Object.fromEntries(Object.entries(universeByYear).map(([y, list]) => [y, new Set(list)]));
+const inUniverse = (symbol, t) => setByYear[new Date(t).getUTCFullYear()]?.has(symbol) ?? false;
+
+log("\nLoading history (cached after the first run)...");
 const data = {};
-for (const s of UNIVERSE) {
+const noData = [];
+for (const s of new Set(["BTCUSDT", ...Object.values(universeByYear).flat()])) {
   const h4 = await loadHistory(s, "4h", DATA_START, Date.now());
   const d1 = await loadHistory(s, "1d", DATA_START, Date.now());
+  // Coins delisted before 2019 (e.g. BCC, VEN) rank on 2018 volume but have nothing left to trade
+  if (h4.length < 300 || d1.length < 50) { noData.push(s); continue; }
   data[s] = { f: computeFeatures(h4), d: computeFeatures(d1) };
-  log(`  ${s.padEnd(9)} 4H ${String(h4.length).padStart(5)} candles from ${day(h4[0].time)}`);
 }
+const SYMBOLS = Object.keys(data);
+log(`  ${SYMBOLS.length} coins loaded${noData.length ? `; no usable history for ${noData.join(", ")}` : ""}`);
 const btc = data.BTCUSDT.d;
-const sim = (params, [from, to], extra = {}) => simulatePortfolio(data, btc, params, { ...PORTFOLIO, from, to, ...extra });
+let portfolio = { ...PORTFOLIO };
+const sim = (params, [from, to], extra = {}) => simulatePortfolio(data, btc, params, { ...portfolio, eligible: inUniverse, from, to, ...extra });
+const variantName = q => `breakout ${q.breakoutLookback}, stop ${q.stopAtr} ATR, trail ${q.trailAtr} ATR, pullback ${q.usePullback ? "on" : "off"}`;
 
-// ─── Stage 1: choose the strategy variant on TRAIN only ───
-log("\nStage 1 — strategy variants on TRAIN (2019-01 → 2023-07)");
+// ─── Stage 1: choose the strategy variant and risk per trade on TRAIN only ───
+log(`\nStage 1 — ${GRID.length} strategy variants on TRAIN (2019-01 → 2023-07)`);
 const gridRows = GRID.map(params => ({ params, s: sim(params, SPLITS.train).stats }));
-for (const { params, s } of gridRows) {
-  log(`  breakout ${String(params.breakoutLookback).padStart(2)}  trail ${params.trailAtr}ATR  pullback ${params.usePullback ? "on " : "off"}  →  ${String(s.trades).padStart(4)} trades  ${f2(s.expectancyR).padStart(5)}R  PF ${f2(s.profitFactor)}  DD ${f1(s.maxDrawdownPct)}%  CAGR ${f1(s.cagrPct)}%`);
+for (const { params: q, s } of gridRows) {
+  log(`  ${variantName(q).padEnd(56)} →  ${String(s.trades).padStart(4)} trades  ${f2(s.expectancyR).padStart(5)}R  PF ${f2(s.profitFactor)}  SQN ${f2(s.sqn)}  DD ${f1(s.maxDrawdownPct)}%`);
 }
-const eligible = gridRows.filter(r => r.s.trades >= 150);
-const best = (eligible.length ? eligible : gridRows).sort((a, b) => b.s.expectancyR - a.s.expectancyR)[0];
+const eligible = gridRows.filter(r => r.s.trades >= MIN_TRAIN_TRADES);
+const best = (eligible.length ? eligible : gridRows).sort((a, b) => (b.s.sqn ?? -Infinity) - (a.s.sqn ?? -Infinity))[0];
 const params = best.params;
-log(`  → chosen: breakout ${params.breakoutLookback}, trail ${params.trailAtr}ATR, pullback ${params.usePullback ? "on" : "off"}`);
+log(`  → chosen (highest train SQN with ≥ ${MIN_TRAIN_TRADES} trades): ${variantName(params)}`);
+
+const riskRows = [];
+for (const maxOpen of MAX_OPEN_LEVELS)
+  for (const riskPct of RISK_LEVELS) riskRows.push({ riskPct, maxOpen, s: sim(params, SPLITS.train, { riskPct, maxOpen }).stats });
+for (const r of riskRows) log(`  risk ${r.riskPct}% × max ${r.maxOpen} positions → train CAGR ${f1(r.s.cagrPct)}%, max drawdown ${f1(r.s.maxDrawdownPct)}%`);
+const withinDd = riskRows.filter(r => r.s.maxDrawdownPct < MAX_DD);
+const chosenPortfolio = withinDd.length
+  ? withinDd.sort((a, b) => b.s.cagrPct - a.s.cagrPct)[0]
+  : [...riskRows].sort((a, b) => a.s.maxDrawdownPct - b.s.maxDrawdownPct)[0];
+const { riskPct, maxOpen } = chosenPortfolio;
+portfolio = { ...PORTFOLIO, riskPct, maxOpen };
+log(`  → ${riskPct}% risk per trade, max ${maxOpen} positions (${withinDd.length ? `highest train CAGR with drawdown < ${MAX_DD}%` : `no combination stayed under ${MAX_DD}% on train; this one has the lowest drawdown`})`);
+
+log("\n  Other ideas, one at a time on the chosen variant (reported, not used to choose):");
+const ideaRows = [["chosen variant as is", {}], ...IDEAS].map(([name, change]) => {
+  const q = { ...params, ...change };
+  return { name, train: sim(q, SPLITS.train).stats, val: sim(q, SPLITS.validation).stats };
+});
+for (const r of ideaRows) log(`    ${r.name.padEnd(54)} train ${f2(r.train.expectancyR).padStart(5)}R PF ${f2(r.train.profitFactor)} | validation ${f2(r.val.expectancyR).padStart(5)}R PF ${f2(r.val.profitFactor)}`);
 
 // ─── Stage 2: train the win-probability model ───
 log("\nStage 2 — model");
-const candidates = UNIVERSE.flatMap(s => generateCandidates(s, data[s].f, data[s].d, btc, params));
+const candidates = SYMBOLS.flatMap(s => generateCandidates(s, data[s].f, data[s].d, btc, params, COSTS, t => inUniverse(s, t)));
 const inSplit = ([a, b]) => candidates.filter(c => c.t >= a && c.t < b);
 const trainC = inSplit(SPLITS.train), valC = inSplit(SPLITS.validation);
 const baseRate = c => (c.reduce((s, x) => s + x.win, 0) / c.length) * 100;
@@ -102,7 +168,9 @@ const bh = s => {
   return (k.at(-1).close / k[0].open - 1) * 100;
 };
 const btcBH = bh("BTCUSDT");
-const basketBH = UNIVERSE.reduce((s, x) => s + bh(x), 0) / UNIVERSE.length;
+// Equal-weight basket of the coins that were in the universe when the test period began
+const testBasket = universeByYear[new Date(SPLITS.test[0]).getUTCFullYear()].filter(x => data[x]);
+const basketBH = testBasket.reduce((s, x) => s + bh(x), 0) / testBasket.length;
 const st = test.stats;
 log(`  strategy${useModel ? " + model" : ""}: ${st.trades} trades, win ${f1(st.winRatePct)}%, ${f2(st.expectancyR)}R/trade, PF ${f2(st.profitFactor)}, return ${f1(st.returnPct)}%, max DD ${f1(st.maxDrawdownPct)}%, in market ${f1(st.exposurePct)}% of the time`);
 if (useModel) log(`  strategy without model: ${testNoModel.stats.trades} trades, ${f2(testNoModel.stats.expectancyR)}R/trade, return ${f1(testNoModel.stats.returnPct)}%`);
@@ -112,9 +180,10 @@ log(`  buy & hold: BTC ${f1(btcBH)}%, equal-weight basket ${f1(basketBH)}%`);
 const checks = [
   ["≥ 100 trades over train+validation+test", gridRows.find(r => r.params === params).s.trades + noFilterVal.trades + st.trades >= 100],
   ["Out-of-sample expectancy > 0.15R (validation)", (useModel ? chosenT.s : noFilterVal).expectancyR > 0.15],
-  ["Out-of-sample expectancy > 0 (test)", st.expectancyR > 0],
+  ["Out-of-sample expectancy > 0.15R (test)", st.expectancyR > 0.15],
   ["Profit factor > 1.4 (test)", st.profitFactor > 1.4],
-  ["Max drawdown < 15% (test)", st.maxDrawdownPct < 15],
+  ["Max drawdown < 15% (test)", st.maxDrawdownPct < MAX_DD],
+  ["Sharpe > 1 (test)", st.sharpe > 1],
 ];
 const pass = checks.every(c => c[1]);
 log(`\nVERDICT: ${pass ? "✅ passes — next step is 90 days of paper trading" : "❌ does not pass every PRD threshold"}`);
@@ -123,30 +192,50 @@ for (const [name, ok] of checks) log(`  ${ok ? "✓" : "✗"} ${name}`);
 // ─── Save model + report ───
 mkdirSync("models", { recursive: true });
 const modelFile = {
-  name: "trend-v1",
+  name: NAME,
   trainedAt: new Date().toISOString(),
   timeframe: "4H",
-  universe: UNIVERSE,
+  // Coins that may be bought, per calendar year (ranked on the year before). universe = the latest year.
+  universeByYear,
+  universe: universeByYear[Math.max(...Object.keys(universeByYear).map(Number))],
   splits: Object.fromEntries(Object.entries(SPLITS).map(([k, [a, b]]) => [k, [day(a), day(b)]])),
   params,
+  // Risk per trade the results were measured with; the bot defaults to it for this model
+  riskPct,
+  maxOpen,
   threshold,
   useModelFilter: useModel,
   featureNames: FEATURE_NAMES,
   ...finalModel,
   metrics: { trainAuc, valAuc, validation: (useModel ? chosenT.s : noFilterVal), test: st, testWithoutModel: testNoModel.stats, btcBuyHoldPct: btcBH, basketBuyHoldPct: basketBH, pass },
 };
-writeFileSync("models/trend-v1.json", JSON.stringify(modelFile, null, 2));
+writeFileSync(`models/${NAME}.json`, JSON.stringify(modelFile, null, 2));
 
 const weights = FEATURE_NAMES.map((n, j) => [n, finalModel.weights[j]]).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
 const exitCounts = test.trades.reduce((m, t) => ((m[t.exitReason] = (m[t.exitReason] || 0) + 1), m), {});
-const bySymbol = UNIVERSE.map(s => {
+const bySymbol = SYMBOLS.map(s => {
   const tr = test.trades.filter(t => t.symbol === s);
   return [s, tr.length, tr.length ? tr.reduce((a, t) => a + t.rMultiple, 0) / tr.length : null, tr.reduce((a, t) => a + t.pnl, 0)];
-});
+}).filter(r => r[1] > 0).sort((a, b) => b[3] - a[3]);
+
+// Do the rules work on coins they were never tuned on? (v1/v2 were built on ORIGINAL_10 only)
+const groupStats = trades => {
+  const r = trades.map(t => t.rMultiple);
+  const win = r.filter(x => x > 0).reduce((a, b) => a + b, 0), loss = -r.filter(x => x <= 0).reduce((a, b) => a + b, 0);
+  return { trades: r.length, expectancyR: r.length ? r.reduce((a, b) => a + b, 0) / r.length : null, pfR: loss ? win / loss : null };
+};
+const finalRuns = { train: sim(params, SPLITS.train, useModel ? { model: trainOnly, threshold } : {}), validation: sim(params, SPLITS.validation, useModel ? { model: trainOnly, threshold } : {}), test };
+const splitRows = Object.entries(finalRuns).map(([period, run]) => ({
+  period,
+  original: groupStats(run.trades.filter(t => ORIGINAL_10.includes(t.symbol))),
+  others: groupStats(run.trades.filter(t => !ORIGINAL_10.includes(t.symbol))),
+}));
+log("\n  Original 10 coins vs the rest (R per trade, profit factor in R):");
+for (const r of splitRows) log(`    ${r.period.padEnd(10)} original 10: ${String(r.original.trades).padStart(3)} trades ${f2(r.original.expectancyR)}R PF ${f2(r.original.pfR)} | other coins: ${String(r.others.trades).padStart(3)} trades ${f2(r.others.expectancyR)}R PF ${f2(r.others.pfR)}`);
 const row = s => `| ${s.trades} | ${f1(s.winRatePct)}% | ${f2(s.expectancyR)}R | ${f2(s.profitFactor)} | ${f1(s.returnPct)}% | ${f1(s.cagrPct)}% | ${f1(s.maxDrawdownPct)}% | ${f2(s.sharpe)} | ${f1(s.exposurePct)}% |`;
 const header = "| Trades | Win rate | Expectancy | Profit factor | Return | CAGR | Max drawdown | Sharpe | Time in market |\n|---|---|---|---|---|---|---|---|---|";
 
-writeFileSync("models/trend-v1-report.md", `# Trend strategy v1 — training report
+writeFileSync(`models/${NAME}-report.md`, `# Trend strategy v3 — training report
 
 Generated ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC by \`npm run train\`.
 
@@ -159,7 +248,17 @@ ${checks.map(([n, ok]) => `- ${ok ? "✓" : "✗"} ${n}`).join("\n")}
 ${header}
 ${row(st)}
 
-${useModel ? `Without the model filter the strategy made ${testNoModel.stats.trades} trades at ${f2(testNoModel.stats.expectancyR)}R per trade (${f1(testNoModel.stats.returnPct)}% return).\n\n` : ""}Buy and hold over the same period: BTC ${f1(btcBH)}%, equal-weight basket of the 10 coins ${f1(basketBH)}%.
+${useModel ? `Without the model filter the strategy made ${testNoModel.stats.trades} trades at ${f2(testNoModel.stats.expectancyR)}R per trade (${f1(testNoModel.stats.returnPct)}% return).\n\n` : ""}Buy and hold over the same period: BTC ${f1(btcBH)}%, equal-weight basket of the ${testBasket.length} coins in the universe at the start ${f1(basketBH)}%.
+
+### Do the rules work on coins they were never tuned on?
+
+The first two versions were designed on 10 hand-picked coins. This table separates those from every other coin in the universe.
+
+| Period | Original 10: trades | Avg R | PF (in R) | Other coins: trades | Avg R | PF (in R) |
+|---|---|---|---|---|---|---|
+${splitRows.map(r => `| ${r.period} | ${r.original.trades} | ${f2(r.original.expectancyR)}R | ${f2(r.original.pfR)} | ${r.others.trades} | ${f2(r.others.expectancyR)}R | ${f2(r.others.pfR)} |`).join("\n")}
+
+### Test period by coin
 
 | Coin | Trades | Avg R | P&L |
 |---|---|---|---|
@@ -169,18 +268,34 @@ Exits: ${Object.entries(exitCounts).map(([k, n]) => `${k.replace(/_/g, " ").toLo
 
 ## How it was built
 
-- **Data:** Binance 4H and daily candles for ${UNIVERSE.join(", ")}.
+)}.", ")}.
 - **Costs:** ${COSTS.fee * 100}% fee per side, ${COSTS.slippage * 100}% slippage per fill, entries at the next candle's open, stops checked against the candle low before the high.
-- **Portfolio rules:** ${PORTFOLIO.riskPct}% of equity risked per trade, at most ${PORTFOLIO.maxOpen} positions, ${PORTFOLIO.maxPositionPct}% max per position, new trades stop for the day after a ${PORTFOLIO.maxDailyLossPct}% loss.
+- **Portfolio rules:** ${riskPct}% of equity risked per trade and at most ${maxOpen} positions (both chosen on train, see below), ${PORTFOLIO.maxPositionPct}% max per position, new trades stop for the day after a ${PORTFOLIO.maxDailyLossPct}% loss.
 - **Splits:** train ${day(SPLITS.train[0])} → ${day(SPLITS.train[1])}, validation → ${day(SPLITS.validation[1])}, test → today.
 
 ### Stage 1: strategy variant (train period only)
 
-| Breakout | Trailing stop | Pullback entries | Trades | Expectancy | Profit factor | Max drawdown | CAGR |
-|---|---|---|---|---|---|---|---|
-${gridRows.map(({ params: q, s }) => `| ${q.breakoutLookback} candles | ${q.trailAtr} ATR | ${q.usePullback ? "on" : "off"} | ${s.trades} | ${f2(s.expectancyR)}R | ${f2(s.profitFactor)} | ${f1(s.maxDrawdownPct)}% | ${f1(s.cagrPct)}% |`).join("\n")}
+All variants were run at 1% risk per trade.
 
-Chosen: highest train expectancy with at least 150 trades → breakout ${params.breakoutLookback}, trailing ${params.trailAtr} ATR, pullback entries ${params.usePullback ? "on" : "off"}.
+| Breakout | Initial stop | Trailing stop | Pullback entries | Trades | Expectancy | Profit factor | SQN | Max drawdown | CAGR |
+|---|---|---|---|---|---|---|---|---|---|
+${gridRows.map(({ params: q, s }) => `| ${q.breakoutLookback} candles | ${q.stopAtr} ATR | ${q.trailAtr} ATR | ${q.usePullback ? "on" : "off"} | ${s.trades} | ${f2(s.expectancyR)}R | ${f2(s.profitFactor)} | ${f2(s.sqn)} | ${f1(s.maxDrawdownPct)}% | ${f1(s.cagrPct)}% |`).join("\n")}
+
+Chosen: highest train SQN with at least ${MIN_TRAIN_TRADES} trades → **${variantName(params)}**.
+
+Portfolio settings (train period, chosen variant):
+
+| Risk per trade | Max positions | Train CAGR | Train max drawdown |
+|---|---|---|---|
+${riskRows.map(r => `| ${r.riskPct}% | ${r.maxOpen} | ${f1(r.s.cagrPct)}% | ${f1(r.s.maxDrawdownPct)}% |`).join("\n")}
+
+Chosen: **${riskPct}% risk, max ${maxOpen} positions**${withinDd.length ? `, the highest train CAGR with drawdown under ${MAX_DD}%` : `. No combination stayed under ${MAX_DD}% on train, so this is the one with the lowest drawdown`}.
+
+### Other ideas tested (train and validation only, not adopted unless noted)
+
+| Change to the chosen variant | Train expectancy | Train PF | Validation expectancy | Validation PF |
+|---|---|---|---|---|
+${ideaRows.map(r => `| ${r.name} | ${f2(r.train.expectancyR)}R | ${f2(r.train.profitFactor)} | ${f2(r.val.expectancyR)}R | ${f2(r.val.profitFactor)} |`).join("\n")}
 
 ### Stage 2: win-probability model
 
@@ -206,9 +321,9 @@ ${weights.map(([n, w]) => `- \`${n}\`: ${w >= 0 ? "+" : ""}${w.toFixed(3)}`).joi
 
 ## Limitations
 
-- **Survivorship bias:** the coins are today's large caps. Coins that collapsed (e.g. LUNA, FTT) aren't in the data, which flatters every crypto backtest.
+- **Survivorship bias is reduced, not gone:** the universe is rebuilt each year from the previous year's volume and includes coins that were later delisted. Coins Binance has removed from its API entirely would still be missing.
 - **One market history:** 2019–2026 includes two bull and two bear markets. That's still a small number of regimes.
 - **Fills:** real slippage in fast markets can be worse than ${COSTS.slippage * 100}%, especially on stop-outs.
 - **Past performance does not guarantee future results.**
 `);
-log("\nSaved models/trend-v1.json and models/trend-v1-report.md");
+log(`\nSaved models/${NAME}.json and models/${NAME}-report.md`);

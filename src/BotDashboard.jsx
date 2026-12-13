@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 
 const API = "/api/bot";
 const TOKEN_KEY = "cryptoagent.botToken";
+const SESSION = "session";
 const POLL_MS = 5000;
 
 const C = {
@@ -38,7 +39,9 @@ function timeAgo(iso) {
 }
 
 async function api(path, token, method = "GET") {
-  const res = await fetch(API + path, { method, headers: { Authorization: `Bearer ${token}` } });
+  // "session" = use the admin's login cookie; anything else is a pasted BOT_ADMIN_TOKEN
+  const headers = token === SESSION ? {} : { Authorization: `Bearer ${token}` };
+  const res = await fetch(API + path, { method, headers, credentials: "same-origin" });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(body.error || `Request failed (${res.status})`);
@@ -158,8 +161,9 @@ function KillDialog({ mode, positions, onCancel, onConfirm, busy }) {
 // ─── Main dashboard ───
 
 export default function BotDashboard() {
-  const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY) || "");
+  const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY) || SESSION);
   const [status, setStatus] = useState(null);
+  const [paper, setPaper] = useState(null);
   const [error, setError] = useState(null);
   const [loginError, setLoginError] = useState(null);
   const [checking, setChecking] = useState(false);
@@ -194,6 +198,16 @@ export default function BotDashboard() {
     const id = setInterval(() => refresh(), POLL_MS);
     return () => clearInterval(id);
   }, [token, refresh]);
+
+  // Paper-trading scoreboard: slow to build (the server caches it), so refresh it rarely
+  useEffect(() => {
+    if (!token) return;
+    let alive = true;
+    const load = () => api("/paper", token).then(r => { if (alive) setPaper(r); }).catch(() => {});
+    load();
+    const id = setInterval(load, 10 * 60_000);
+    return () => { alive = false; clearInterval(id); };
+  }, [token]);
 
   async function login(t) {
     setChecking(true);
@@ -243,7 +257,7 @@ export default function BotDashboard() {
   );
 
   const shell = children => (
-    <div style={{ background: C.bg, color: C.text, fontFamily: "'Segoe UI', sans-serif", height: "100vh", display: "flex", flexDirection: "column", overflow: "hidden", fontSize: 13 }}>
+    <div style={{ background: C.bg, color: C.text, fontFamily: "'Segoe UI', sans-serif", height: "100%", display: "flex", flexDirection: "column", overflow: "hidden", fontSize: 13 }}>
       {header}
       {children}
       <style>{`::-webkit-scrollbar{width:4px;height:4px} ::-webkit-scrollbar-thumb{background:${C.border};border-radius:2px}`}</style>
@@ -318,8 +332,60 @@ export default function BotDashboard() {
           {"  "}Unseen test period {status.model.testPeriod?.[0]} → {status.model.testPeriod?.[1]}: {status.model.test.trades} trades,
           win rate {status.model.test.winRatePct?.toFixed(0)}%, {status.model.test.expectancyR?.toFixed(2)}R/trade,
           return {status.model.test.returnPct?.toFixed(1)}% (BTC buy & hold {status.model.btcBuyHoldPct?.toFixed(1)}%),
-          max drawdown {status.model.test.maxDrawdownPct?.toFixed(1)}%. Full report: models/trend-v1-report.md
+          max drawdown {status.model.test.maxDrawdownPct?.toFixed(1)}%. Full report: models/{status.model.name}-report.md
         </div>
+      )}
+
+      {/* Paper-trading scoreboard: replay of each model since it was frozen, next to the live bot */}
+      {paper && (
+        <Panel title="▣ PAPER TRADING SCOREBOARD" right={<span>since {paper.since.slice(0, 10)} · {paper.days.toFixed(0)} days</span>} style={{ flexShrink: 0 }}>
+          <div style={{ fontFamily: mono, fontSize: 10, color: C.soft, padding: "10px 14px", lineHeight: 1.8 }}>
+            <div style={{ color: C.muted, marginBottom: 6 }}>
+              What each model would have done with the bot online for every candle (replayed from price history), against what the running bot did.
+              A verdict needs {paper.minTrades} closed trades.
+            </div>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ color: C.muted, textAlign: "right" }}>
+                  <th style={{ textAlign: "left", fontWeight: 400 }}>MODEL</th>
+                  <th style={{ fontWeight: 400 }}>CLOSED</th><th style={{ fontWeight: 400 }}>OPEN</th><th style={{ fontWeight: 400 }}>AVG R</th>
+                  <th style={{ fontWeight: 400 }}>PROFIT FACTOR</th><th style={{ fontWeight: 400 }}>RETURN</th><th style={{ fontWeight: 400 }}>MAX DD</th>
+                </tr>
+              </thead>
+              <tbody>
+                {paper.replays.map(m => (
+                  <tr key={m.model} style={{ textAlign: "right", color: m.active ? C.text : C.soft }}>
+                    <td style={{ textAlign: "left" }}>{m.model}{m.active ? " (active)" : ""}</td>
+                    <td>{m.closedTrades}</td><td>{m.open.length}</td>
+                    <td style={{ color: pnlColor(m.expectancyR) }}>{m.expectancyR != null ? m.expectancyR.toFixed(2) + "R" : "—"}</td>
+                    <td>{m.profitFactor != null && Number.isFinite(m.profitFactor) ? m.profitFactor.toFixed(2) : "—"}</td>
+                    <td style={{ color: pnlColor(m.returnPct) }}>{m.returnPct.toFixed(2)}%</td>
+                    <td>{m.maxDrawdownPct.toFixed(1)}%</td>
+                  </tr>
+                ))}
+                <tr style={{ textAlign: "right", borderTop: `1px solid ${C.border}` }}>
+                  <td style={{ textAlign: "left" }}>live paper bot</td>
+                  {paper.live.found ? (
+                    <>
+                      <td>{paper.live.closedTrades}</td><td>{paper.live.open.length}</td>
+                      <td style={{ color: pnlColor(paper.live.expectancyR) }}>{paper.live.expectancyR != null ? paper.live.expectancyR.toFixed(2) + "R" : "—"}</td>
+                      <td>{paper.live.profitFactor != null && Number.isFinite(paper.live.profitFactor) ? paper.live.profitFactor.toFixed(2) : "—"}</td>
+                      <td colSpan={2} style={{ color: C.muted }}>{paper.live.running ? "running" : "stopped"}</td>
+                    </>
+                  ) : <td colSpan={6} style={{ color: C.muted }}>not started in paper mode yet</td>}
+                </tr>
+              </tbody>
+            </table>
+            {(() => {
+              const act = paper.replays.find(m => m.active);
+              return act ? (
+                <div style={{ marginTop: 8, color: act.verdict.pass ? C.green : act.verdict.ready ? C.red : C.yellow }}>
+                  {act.verdict.pass ? "✓ " : act.verdict.ready ? "✗ " : "… "}{act.verdict.text}
+                </div>
+              ) : null;
+            })()}
+          </div>
+        </Panel>
       )}
 
       {/* Open positions */}
