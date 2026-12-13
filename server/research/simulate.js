@@ -18,39 +18,64 @@ export const COSTS = { fee: 0.001, slippage: 0.0005 };
 function openPos(f, j, signal, p, costs) {
   const fill = f.candles[j].open * (1 + costs.slippage);
   const stop = fill - p.stopAtr * signal.atr;
-  return { entryIdx: j, fill, stop, initialStop: stop, highest: f.candles[j].open, exitNextOpen: false };
+  return { entryIdx: j, fill, stop, initialStop: stop, highest: f.candles[j].open, exitNextOpen: null, partial: null };
 }
+
+/** Stop level that exits a trade at roughly zero after fees and slippage. */
+export const breakEvenStop = (fill, costs) => fill * (1 + 2 * (costs.fee + costs.slippage));
 
 /**
  * Advances a position through candle j. Returns { price, reason } if it exits, else null.
- * Mutates pos (trailing stop, highest high).
+ * Mutates pos (trailing stop, highest high, partial take-profit, pending exits).
+ *
+ * Optional exit rules (all off by default, see DEFAULT_PARAMS):
+ *   partialAtR    sell partialFrac of the position once the high reaches +partialAtR R,
+ *                 then move the stop on the rest to break-even
+ *   timeStopBars  if, after this many candles, the close is still below +timeStopMinR R
+ *                 and no partial was taken, exit at the next open (dead trades tie up risk)
  */
 function stepPos(pos, f, j, d, p, costs) {
   const k = f.candles[j];
-  if (j > pos.entryIdx && pos.exitNextOpen) return { price: k.open * (1 - costs.slippage), reason: "REGIME_EXIT" };
+  if (j > pos.entryIdx && pos.exitNextOpen) return { price: k.open * (1 - costs.slippage), reason: pos.exitNextOpen };
   if (j > pos.entryIdx && k.open <= pos.stop) return { price: k.open * (1 - costs.slippage), reason: "STOP_GAP" };
+  // Worst case inside a candle: the low comes before the high
   if (k.low <= pos.stop) {
-    return { price: pos.stop * (1 - costs.slippage), reason: pos.stop > pos.initialStop ? "TRAILING_STOP" : "STOP_LOSS" };
+    const reason = pos.beStop && pos.stop <= pos.beStop ? "BREAK_EVEN_STOP" : pos.stop > pos.initialStop ? "TRAILING_STOP" : "STOP_LOSS";
+    return { price: pos.stop * (1 - costs.slippage), reason };
+  }
+  const risk = pos.fill - pos.initialStop;
+  if (p.partialAtR && !pos.partial) {
+    const target = pos.fill + p.partialAtR * risk;
+    if (k.high >= target) {
+      pos.partial = { price: Math.max(target, j > pos.entryIdx ? k.open : target) * (1 - costs.slippage), frac: p.partialFrac };
+      pos.beStop = breakEvenStop(pos.fill, costs);
+      pos.stop = Math.max(pos.stop, pos.beStop);
+    }
   }
   pos.highest = Math.max(pos.highest, k.high);
   if (f.atr[j] !== null) pos.stop = trailStop(pos.stop, pos.highest, f.atr[j], p.trailAtr);
   if (p.regimeExit) {
     const dj = lastClosedAt(d.candles, k.closeTime);
-    if (dj >= 0 && d.ema200[dj] !== null && d.close[dj] < d.ema200[dj]) pos.exitNextOpen = true;
+    if (dj >= 0 && d.ema200[dj] !== null && d.close[dj] < d.ema200[dj]) pos.exitNextOpen = "REGIME_EXIT";
+  }
+  if (p.timeStopBars && !pos.exitNextOpen && !pos.partial && j - pos.entryIdx >= p.timeStopBars && k.close < pos.fill + p.timeStopMinR * risk) {
+    pos.exitNextOpen = "TIME_STOP";
   }
   return null;
 }
 
+/** Net R of the whole trade, blending a partial exit with the final one. */
 function rMultiple(pos, exitPrice, costs) {
-  const pnlPerUnit = exitPrice * (1 - costs.fee) - pos.fill * (1 + costs.fee);
-  return pnlPerUnit / (pos.fill - pos.initialStop);
+  const r = price => (price * (1 - costs.fee) - pos.fill * (1 + costs.fee)) / (pos.fill - pos.initialStop);
+  return pos.partial ? pos.partial.frac * r(pos.partial.price) + (1 - pos.partial.frac) * r(exitPrice) : r(exitPrice);
 }
 
 /**
  * Every trade the strategy would take on one coin, one at a time, ignoring
  * capital limits. These are the training examples for the model.
+ * eligible(t) → false blocks new entries at time t (coin not in that year's universe).
  */
-export function generateCandidates(symbol, f, d, btc, params = DEFAULT_PARAMS, costs = COSTS) {
+export function generateCandidates(symbol, f, d, btc, params = DEFAULT_PARAMS, costs = COSTS, eligible = null) {
   const p = { ...DEFAULT_PARAMS, ...params };
   const out = [];
   let pos = null, pending = null;
@@ -69,6 +94,7 @@ export function generateCandidates(symbol, f, d, btc, params = DEFAULT_PARAMS, c
       continue;
     }
     if (j + 1 >= f.candles.length) break;
+    if (eligible && !eligible(f.candles[j].closeTime)) continue;
     const s = evaluate(j, f, d, btc, p);
     if (s.action === "BUY") pending = { signal: s, t: f.candles[j].closeTime };
   }
@@ -77,7 +103,8 @@ export function generateCandidates(symbol, f, d, btc, params = DEFAULT_PARAMS, c
 
 /**
  * Full portfolio simulation across coins with the bot's risk rules.
- * opts: { from, to, model, threshold, riskPct, maxOpen, maxPositionPct, maxDailyLossPct, startingBalance, minOrder }
+ * opts: { from, to, model, threshold, riskPct, maxOpen, maxPositionPct, maxDailyLossPct, startingBalance, minOrder,
+ *         eligible(symbol, t) → may this coin be BOUGHT at time t (point-in-time universe); exits always run }
  */
 export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {}, costs = COSTS) {
   const p = { ...DEFAULT_PARAMS, ...params };
@@ -105,7 +132,7 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
     const ps = positions[sym];
     const proceeds = ps.qty * exit.price * (1 - costs.fee);
     cash += proceeds;
-    const pnl = proceeds - ps.quoteSpent;
+    const pnl = proceeds + (ps.partialProceeds || 0) - ps.quoteSpent;
     trades.push({
       symbol: sym, setup: ps.setup, prob: ps.prob, openedAt: ps.t, closedAt: t,
       entryPrice: ps.fill, exitPrice: exit.price, pnl, rMultiple: rMultiple(ps, exit.price, costs), exitReason: exit.reason,
@@ -132,7 +159,15 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
         }
       }
       if (positions[s]) {
-        const exit = stepPos(positions[s], f, j, data[s].d, p, costs);
+        const ps = positions[s];
+        const exit = stepPos(ps, f, j, data[s].d, p, costs);
+        if (ps.partial && ps.partialProceeds === undefined) {
+          // Book the partial sale: the rest of the position keeps running
+          const soldQty = ps.qty * ps.partial.frac;
+          ps.partialProceeds = soldQty * ps.partial.price * (1 - costs.fee);
+          cash += ps.partialProceeds;
+          ps.qty -= soldQty;
+        }
         if (exit) close(s, exit, t);
       }
       lastClose[s] = f.candles[j].close;
@@ -152,6 +187,7 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
     for (const s of symbols) {
       const j = idx[s].get(t);
       if (j === undefined || positions[s] || pending[s] || j + 1 >= data[s].f.candles.length) continue;
+      if (o.eligible && !o.eligible(s, t)) continue;
       const sig = evaluate(j, data[s].f, data[s].d, btc, p);
       if (sig.action !== "BUY") continue;
       sig.prob = o.model ? predict(o.model, sig.features) : null;
@@ -168,6 +204,8 @@ export function simulatePortfolio(data, btc, params = DEFAULT_PARAMS, opts = {},
   // Close anything still open at the end of the window
   const tEnd = timeline.at(-1);
   for (const s of Object.keys(positions)) close(s, { price: lastClose[s] * (1 - costs.slippage), reason: "END_OF_PERIOD" }, tEnd);
+  // The last equity point must include the exit costs of those final closes
+  if (curve.length) curve[curve.length - 1] = { t: tEnd, equity: cash };
 
   return { trades, curve, stats: portfolioStats(trades, curve, o.startingBalance, barsInMarket / (timeline.length || 1)) };
 }
@@ -185,7 +223,12 @@ export function portfolioStats(trades, curve, start, exposure) {
   const mean = rets.reduce((s, r) => s + r, 0) / (rets.length || 1);
   const sd = Math.sqrt(rets.reduce((s, r) => s + (r - mean) ** 2, 0) / (rets.length || 1));
   const years = curve.length ? (curve.at(-1).t - curve[0].t) / (365 * 86_400_000) : 0;
+  // System Quality Number: mean R / sd R × √trades. Rewards consistency, not just big averages.
+  const rs = trades.map(t => t.rMultiple);
+  const meanR = rs.reduce((s, r) => s + r, 0) / (rs.length || 1);
+  const sdR = Math.sqrt(rs.reduce((s, r) => s + (r - meanR) ** 2, 0) / (rs.length || 1));
   return {
+    sqn: rs.length > 1 && sdR ? (meanR / sdR) * Math.sqrt(rs.length) : null,
     trades: trades.length,
     winRatePct: trades.length ? (wins.length / trades.length) * 100 : null,
     expectancyR: trades.length ? trades.reduce((s, t) => s + t.rMultiple, 0) / trades.length : null,

@@ -16,10 +16,25 @@ import { analyzeSymbol } from "../analysis.js";
 import { PaperBroker, BinanceBroker } from "./brokers.js";
 import { analyzeTrend } from "../strategy/live.js";
 import { trailStop } from "../strategy/trendStrategy.js";
-import { loadTrendModel } from "../strategy/model.js";
+import { loadTrendModel, universeFor } from "../strategy/model.js";
 
-// The 10 coins trend strategy v1 was trained and tested on
+// Fallback if no trained model file is found (the 10 coins trend v1 was built on)
 const TREND_UNIVERSE = "BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,XRPUSDT,ADAUSDT,DOGEUSDT,AVAXUSDT,DOTUSDT,LINKUSDT";
+// A signal older than this is not acted on: the backtest assumes a fill right after the candle closes
+const DEFAULT_ENTRY_MAX_DELAY_MIN = 30;
+
+/**
+ * Each mode keeps its own state file, so switching between paper and testnet
+ * never mixes their positions. data/bot-state.json (the old shared name) is
+ * still used if it already belongs to this mode.
+ */
+function defaultStateFile(mode) {
+  const legacy = "data/bot-state.json";
+  try {
+    if (existsSync(legacy) && JSON.parse(readFileSync(legacy, "utf8")).mode === mode) return legacy;
+  } catch { /* unreadable legacy file: use the per-mode name */ }
+  return `data/bot-state-${mode}.json`;
+}
 
 const LIVE_CONFIRMATION = "I_UNDERSTAND_REAL_MONEY_RISK";
 const MAX_LOG = 200;
@@ -33,23 +48,26 @@ export function loadBotConfig(env = process.env) {
   const mode = (env.BOT_MODE || "paper").toLowerCase();
   if (!["paper", "testnet", "live"].includes(mode)) throw new Error(`BOT_MODE must be paper, testnet or live (got "${mode}")`);
 
-  // trend  = trend strategy v1 + trained model (4H, see models/trend-v1-report.md)
+  // trend  = trend strategy + trained model (4H, see models/trend-v2-report.md)
   // legacy = original indicator-score / AI signals
   const strategy = (env.BOT_STRATEGY || "trend").toLowerCase();
   if (!["trend", "legacy"].includes(strategy)) throw new Error(`BOT_STRATEGY must be trend or legacy (got "${strategy}")`);
   const isTrend = strategy === "trend";
+  const model = isTrend ? loadTrendModel(env.TREND_MODEL_FILE || undefined) : null;
 
   const config = {
     mode,
     strategy,
-    symbols: (env.BOT_SYMBOLS || (isTrend ? TREND_UNIVERSE : "BTCUSDT,ETHUSDT")).split(",").map(s => s.trim().toUpperCase()).filter(Boolean),
+    // Trend: the model's universe for the current year (top coins by last year's volume)
+    symbols: (env.BOT_SYMBOLS || (isTrend ? universeFor(model).join(",") || TREND_UNIVERSE : "BTCUSDT,ETHUSDT")).split(",").map(s => s.trim().toUpperCase()).filter(Boolean),
     timeframe: isTrend ? "4H" : env.BOT_TIMEFRAME || "1H", // the model was trained on 4H only
     strategyMode: (env.BOT_STRATEGY_MODE || "SWING").toUpperCase(),
     useAI: env.BOT_USE_AI === "true",
-    riskPerTradePct: num(env.BOT_RISK_PER_TRADE, 1),
+    // Trend defaults to the risk its model was tested with (keeps drawdown within what was measured)
+    riskPerTradePct: num(env.BOT_RISK_PER_TRADE, model?.riskPct ?? 1),
     // Defaults match the settings the trend strategy was tested with
     maxPositionPct: num(env.BOT_MAX_POSITION_PCT, 25),
-    maxOpenPositions: num(env.BOT_MAX_OPEN_POSITIONS, 4),
+    maxOpenPositions: num(env.BOT_MAX_OPEN_POSITIONS, model?.maxOpen ?? 4),
     maxDailyLossPct: num(env.BOT_MAX_DAILY_LOSS, 3),
     minConfidence: num(env.BOT_MIN_CONFIDENCE, 70),
     minRiskReward: num(env.BOT_MIN_RR, 2),
@@ -59,7 +77,8 @@ export function loadBotConfig(env = process.env) {
     scanSeconds: num(env.BOT_SCAN_SECONDS, 300),
     monitorSeconds: num(env.BOT_MONITOR_SECONDS, 15),
     paperBalance: num(env.BOT_PAPER_BALANCE, 10_000),
-    stateFile: resolve(env.BOT_STATE_FILE || "data/bot-state.json"),
+    entryMaxDelayMinutes: num(env.BOT_ENTRY_MAX_DELAY_MIN, DEFAULT_ENTRY_MAX_DELAY_MIN),
+    stateFile: resolve(env.BOT_STATE_FILE || defaultStateFile(mode)),
     autostart: env.BOT_AUTOSTART === "true",
   };
 
@@ -284,7 +303,9 @@ export class TradingBot {
   async scanTrend() {
     const seen = (this.state.lastCandle ||= {});
     const buys = [];
-    for (const symbol of this.config.symbols) {
+    // Coins that dropped out of this year's universe are still managed until their trade exits
+    const symbols = new Set([...this.config.symbols, ...Object.keys(this.state.positions)]);
+    for (const symbol of symbols) {
       const view = await analyzeTrend(symbol);
       if (seen[symbol] === view.candleCloseTime) continue; // already acted on this candle
       seen[symbol] = view.candleCloseTime;
@@ -304,7 +325,15 @@ export class TradingBot {
         }
         continue;
       }
-      if (view.signal) buys.push([symbol, view.signal]);
+      if (!view.signal || !this.config.symbols.includes(symbol)) continue;
+      // The backtest fills right after the candle closes. If the bot was offline then,
+      // buying hours later at a different price is not the trade that was tested.
+      const lateMin = (this.now() - view.candleCloseTime) / 60_000;
+      if (lateMin > this.config.entryMaxDelayMinutes) {
+        this.log("SKIP", `${symbol} ${view.signal.setup} skipped: the signal is ${Math.round(lateMin)} min old (bot was not running when the candle closed)`, { symbol });
+        continue;
+      }
+      buys.push([symbol, view.signal]);
     }
 
     buys.sort((a, b) => b[1].confidence - a[1].confidence);

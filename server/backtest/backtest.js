@@ -276,7 +276,7 @@ function summarize(trades, curve, start, final) {
 }
 
 /** Results for each half of the period: a real edge should show up in both. */
-function splitHalves(trades, start, end) {
+export function splitHalves(trades, start, end) {
   const mid = start + (end - start) / 2;
   return {
     firstHalf: tradeStats(trades.filter(t => Date.parse(t.closedAt) < mid)),
@@ -293,7 +293,9 @@ export function verdict(result) {
   if (!(s.profitFactor > 1.4)) reasons.push(`profit factor ${fmt(s.profitFactor)} (need > 1.4)`);
   if (!(s.maxDrawdownPct < 15)) reasons.push(`max drawdown ${fmt(s.maxDrawdownPct)}% (need < 15%)`);
   const { firstHalf: a, secondHalf: b } = result.halves;
-  if (!(a.expectancyR > 0 && b.expectancyR > 0)) reasons.push("not profitable in both halves of the period");
+  if (!a.trades || !b.trades) reasons.push("no trades in one half of the period (it stayed in cash), so consistency can't be checked");
+  else if (!(a.expectancyR > 0 && b.expectancyR > 0)) reasons.push("not profitable in both halves of the period");
+  if (result.settings?.outOfSample === false) reasons.push("window overlaps the model's training data, so this is not an honest out-of-sample test");
   return { pass: reasons.length === 0, reasons };
 }
 

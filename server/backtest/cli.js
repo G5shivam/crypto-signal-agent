@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-// Usage: npm run backtest -- [--symbols BTCUSDT,ETHUSDT] [--timeframe 1H] [--days 365]
-// Uses the bot settings from .env (risk, confidence, R:R ...) unless overridden here.
+// Usage: npm run backtest -- [--strategy trend|legacy] [--symbols BTCUSDT,ETHUSDT] [--timeframe 1H] [--days 365]
+// --strategy defaults to BOT_STRATEGY (default trend), so it tests what the bot actually trades.
+//   trend : trend strategy + trained model (v3) on 4H. Symbols default to the model's universe; --timeframe is ignored.
+//           Compare an older model with TREND_MODEL_FILE=models/trend-v2.json npm run backtest
+//   legacy: the old indicator-score engine on --timeframe.
+// Uses the bot settings from .env (risk, positions, balance...) unless overridden here.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
 import { resolve } from "path";
 import { runBacktest, verdict } from "./backtest.js";
+import { runTrendBacktest } from "./trendBacktest.js";
 
 // Load .env the same way the server does
 if (existsSync(".env")) {
@@ -20,45 +25,74 @@ const args = Object.fromEntries(
     return [k, v.join(" ")];
   }),
 );
-const symbols = (args.symbols || process.env.BOT_SYMBOLS || "BTCUSDT,ETHUSDT").split(",").map(s => s.trim().toUpperCase());
-const timeframe = args.timeframe || process.env.BOT_TIMEFRAME || "1H";
+const strategy = (args.strategy || process.env.BOT_STRATEGY || "trend").toLowerCase();
+if (!["trend", "legacy"].includes(strategy)) {
+  console.error(`--strategy must be trend or legacy (got "${strategy}")`);
+  process.exit(1);
+}
+const symbolList = args.symbols || process.env.BOT_SYMBOLS || (strategy === "trend" ? "" : "BTCUSDT,ETHUSDT");
+const symbols = symbolList.split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
+const timeframe = strategy === "trend" ? "4H" : args.timeframe || process.env.BOT_TIMEFRAME || "1H";
 const days = Number(args.days || 365);
+if (!(days > 0)) {
+  console.error("--days must be a positive number");
+  process.exit(1);
+}
 const env = { ...process.env };
 // Any --BOT_SETTING=value on the command line overrides .env, e.g. --BOT_MIN_CONFIDENCE 60
 for (const [k, v] of Object.entries(args)) if (k.startsWith("BOT_")) env[k] = v;
 
 const f = (n, d = 2) => (n === null || n === undefined ? "—" : Number.isFinite(n) ? n.toFixed(d) : "∞");
 const started = Date.now();
+const onProgress = m => console.log(m);
 
-const result = await runBacktest({ symbols, timeframe, days, env, onProgress: m => console.log(m) });
+const result = strategy === "trend"
+  ? await runTrendBacktest({ symbols, days, env, onProgress })
+  : await runBacktest({ symbols, timeframe, days, env, onProgress });
 const s = result.summary;
 const v = verdict(result);
+const cfg = result.settings;
+
+const settingsText = strategy === "trend"
+  ? `Strategy: ${cfg.model} (trained ${cfg.trainedAt?.slice(0, 10)}): ${cfg.params.breakoutLookback}-candle breakout, stop ${cfg.params.stopAtr} ATR, trailing ${cfg.params.trailAtr} ATR,
+          model filter ${cfg.modelFilter === null ? "off" : `prob ≥ ${cfg.modelFilter}`}, max ${cfg.maxOpenPositions} positions,
+          risk ${cfg.riskPerTradePct}%/trade${cfg.modelRiskPct != null && cfg.modelRiskPct !== cfg.riskPerTradePct ? ` (⚠ the model was tested at ${cfg.modelRiskPct}%, set by BOT_RISK_PER_TRADE)` : ""}, fees ${cfg.feePct}% + slippage ${cfg.slippagePct}% per fill
+Data:     ${cfg.outOfSample
+      ? `✓ out-of-sample (every day tested is after ${cfg.modelTestStart}, when the model's test period began)`
+      : `⚠ IN-SAMPLE: starts before ${cfg.modelTestStart}, so it overlaps the data the model was trained and tuned on. Results are flattered.`}` +
+    (cfg.universeByYear ? `\nUniverse: top coins by the previous year's volume, rebuilt each year (${Object.entries(cfg.universeByYear).map(([y, l]) => `${y}: ${l.length}`).join(", ")})` : "") +
+    (cfg.skippedSymbols.length ? `\nSkipped:  ${cfg.skippedSymbols.join(", ")} (not in the model's universe, or no history)` : "")
+  : `Strategy: legacy indicator score, ${cfg.strategyMode}, min confidence ${cfg.minConfidence}%, min R:R ${cfg.minRiskReward},
+          risk ${cfg.riskPerTradePct}%/trade, fees ${cfg.feePct}% + slippage ${cfg.slippagePct}% per fill`;
 
 console.log(`
-══════════════ BACKTEST: ${symbols.join(", ")} @ ${timeframe}, last ${days} days ══════════════
-Settings: ${result.settings.strategyMode}, min confidence ${result.settings.minConfidence}%, min R:R ${result.settings.minRiskReward},
-          risk ${result.settings.riskPerTradePct}%/trade, fees ${result.settings.feePct}% + slippage ${result.settings.slippagePct}% per fill
+══════════════ BACKTEST: ${cfg.symbols.length > 12 ? `${cfg.symbols.length} coins` : cfg.symbols.join(", ")} @ ${timeframe}, last ${days} days ══════════════
+${settingsText}
 
-Return          ${f(s.returnPct)}%   ($${f(result.settings.startingBalance, 0)} → $${f(s.finalBalance)})
+Return          ${f(s.returnPct)}%   ($${f(cfg.startingBalance, 0)} → $${f(s.finalBalance)})
 Trades          ${s.trades}
 Win rate        ${f(s.winRatePct, 1)}%
 Expectancy      ${f(s.expectancyR)}R per trade   (avg win ${f(s.avgWinR)}R, avg loss ${f(s.avgLossR)}R)
 Profit factor   ${f(s.profitFactor)}
 Max drawdown    ${f(s.maxDrawdownPct)}%
-Sharpe          ${f(s.sharpe)}
+Sharpe          ${f(s.sharpe)}${s.exposurePct !== undefined ? `\nTime in market  ${f(s.exposurePct, 1)}%` : ""}
 
 First half      ${result.halves.firstHalf.trades} trades, ${f(result.halves.firstHalf.expectancyR)}R/trade
 Second half     ${result.halves.secondHalf.trades} trades, ${f(result.halves.secondHalf.expectancyR)}R/trade
 
 Per coin:`);
-for (const [sym, st] of Object.entries(result.bySymbol)) {
+const coinRows = Object.entries(result.bySymbol);
+const quiet = coinRows.length > 12 ? coinRows.filter(([, st]) => !st.trades).length : 0;
+for (const [sym, st] of coinRows) {
+  if (quiet && !st.trades) continue;
   console.log(`  ${sym.padEnd(10)} ${String(st.trades).padStart(4)} trades   ${f(st.expectancyR).padStart(6)}R/trade   P&L $${f(st.totalPnl).padStart(9)}   buy & hold ${f(st.buyHoldPct)}%`);
 }
+if (quiet) console.log(`  ${quiet} other coins: no trades`);
 console.log(`\nExits: ${Object.entries(result.byExitReason).map(([k, n]) => `${k} ${n}`).join(", ") || "none"}`);
 console.log(`\nVERDICT: ${v.pass ? "✅ PASSES the PRD thresholds — next step is paper trading" : "❌ Not ready for real money"}`);
 for (const r of v.reasons) console.log(`  • ${r}`);
 
 mkdirSync("data/backtests", { recursive: true });
-const out = resolve(`data/backtests/${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
+const out = resolve(`data/backtests/${new Date().toISOString().replace(/[:.]/g, "-")}-${strategy}.json`);
 writeFileSync(out, JSON.stringify({ ...result, verdict: v }, null, 2));
 console.log(`\nFull results: ${out}  (${((Date.now() - started) / 1000).toFixed(1)}s)`);

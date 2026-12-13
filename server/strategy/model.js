@@ -78,9 +78,23 @@ export function calibration(scores, labels, buckets = [0, 0.2, 0.3, 0.4, 0.5, 0.
   return out;
 }
 
+/**
+ * Coins the strategy may buy at time t. Newer models carry a point-in-time
+ * universe per calendar year (ranked on the year before); if the year is
+ * missing (e.g. the model has not been retrained since New Year), the most
+ * recent earlier year is used. Older models have one fixed list.
+ */
+export function universeFor(model, t = Date.now()) {
+  const byYear = model?.universeByYear;
+  if (!byYear) return model?.universe || [];
+  const year = new Date(t).getUTCFullYear();
+  const years = Object.keys(byYear).map(Number).filter(y => y <= year);
+  return years.length ? byYear[Math.max(...years)] : [];
+}
+
 let cached = null;
-/** Loads the trained model shipped with the app (models/trend-v1.json). */
-export function loadTrendModel(file = process.env.TREND_MODEL_FILE || "models/trend-v1.json") {
+/** Loads the trained model shipped with the app (models/trend-v3.json; v1 and v2 are kept for comparison). */
+export function loadTrendModel(file = process.env.TREND_MODEL_FILE || "models/trend-v3.json") {
   if (cached && cached.file === file) return cached.model;
   const path = resolve(file);
   if (!existsSync(path)) return null;

@@ -101,7 +101,7 @@ test("bot: trend strategy is the default with the trained universe on 4H", () =>
   const c = loadBotConfig({});
   assert.equal(c.strategy, "trend");
   assert.equal(c.timeframe, "4H");
-  assert.equal(c.symbols.length, 10);
+  assert.ok(c.symbols.length >= 10 && c.symbols.includes("BTCUSDT"), "the model universe for this year");
   assert.equal(loadBotConfig({ BOT_STRATEGY: "legacy" }).symbols.length, 2);
 });
 
@@ -129,4 +129,31 @@ test("bot: trailing positions have no take-profit, no break-even, and exit as TR
   prices.BTCUSDT = 149;
   await bot.monitorPositions();
   assert.equal(bot.state.trades[0].exitReason, "TRAILING_STOP");
+});
+
+test("simulator: partial take-profit and time stop keep the books consistent", () => {
+  const syms = ["AAAUSDT", "BBBUSDT"];
+  const d = computeFeatures(makeCandles(400, D1, i => 100 * Math.exp(i * 0.01)));
+  const data = Object.fromEntries(syms.map((s, n) => [s, { f: computeFeatures(makeCandles(1500, H4, i => trendPrice(i + n * 17))), d }]));
+  for (const extra of [{ partialAtR: 1 }, { timeStopBars: 10, timeStopMinR: 5 }, {}]) {
+    const r = simulatePortfolio(data, d, { breakoutLookback: 20, adxMin: 0, volMin: 0, ...extra }, { from: 0, to: Infinity, startingBalance: 10_000 });
+    assert.ok(r.trades.length > 0);
+    const pnl = r.trades.reduce((s, t) => s + t.pnl, 0);
+    // Everything is closed at the end, so final equity must equal start + realised P&L
+    assert.ok(Math.abs(r.curve.at(-1).equity - (10_000 + pnl)) < 1e-6, `books don't balance for ${JSON.stringify(extra)}`);
+    assert.ok(r.trades.every(t => Number.isFinite(t.rMultiple)));
+    if (extra.timeStopBars) assert.ok(r.trades.some(t => t.exitReason === "TIME_STOP"), "expected time-stop exits");
+  }
+  // Partial exits blend R: a half sold at +1R means a later break-even stop still nets about +0.5R
+  const partial = generateCandidates("AAAUSDT", data.AAAUSDT.f, d, d, { breakoutLookback: 20, adxMin: 0, volMin: 0, partialAtR: 1 });
+  for (const c of partial.filter(x => x.exitReason === "BREAK_EVEN_STOP")) assert.ok(c.R > 0.4 && c.R < 0.6, `R ${c.R}`);
+});
+
+test("bot: trend risk per trade defaults to the model's tested risk unless set", async () => {
+  const { writeFileSync } = await import("fs");
+  const file = join(mkdtempSync(join(tmpdir(), "model-")), "m.json");
+  writeFileSync(file, JSON.stringify({ name: "t", riskPct: 0.5, params: {} }));
+  assert.equal(loadBotConfig({ TREND_MODEL_FILE: file }).riskPerTradePct, 0.5);
+  assert.equal(loadBotConfig({ TREND_MODEL_FILE: file, BOT_RISK_PER_TRADE: "1" }).riskPerTradePct, 1);
+  assert.equal(loadBotConfig({ TREND_MODEL_FILE: file, BOT_STRATEGY: "legacy" }).riskPerTradePct, 1);
 });
