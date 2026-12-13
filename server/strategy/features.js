@@ -100,11 +100,30 @@ export function volumeRatioSeries(k, n = 20) {
   return out;
 }
 
+/** Bollinger basis: simple moving average and standard deviation of the last n closes (including the current one). */
+export function bollingerSeries(closes, n = 20) {
+  const mid = new Array(closes.length).fill(null), sd = new Array(closes.length).fill(null);
+  let sum = 0, sumSq = 0;
+  for (let i = 0; i < closes.length; i++) {
+    sum += closes[i];
+    sumSq += closes[i] ** 2;
+    if (i >= n) { sum -= closes[i - n]; sumSq -= closes[i - n] ** 2; }
+    if (i >= n - 1) {
+      mid[i] = sum / n;
+      sd[i] = Math.sqrt(Math.max(0, sumSq / n - mid[i] ** 2));
+    }
+  }
+  return { mid, sd };
+}
+
 /** All series the strategy needs, for one candle history. */
 export function computeFeatures(k) {
   const close = k.map(c => c.close);
   const { adx, plusDI, minusDI } = adxSeries(k, 14);
+  const bb = bollingerSeries(close, 20);
   return {
+    bbMid: bb.mid,
+    bbSd: bb.sd,
     candles: k,
     close,
     ema20: emaSeries(close, 20),

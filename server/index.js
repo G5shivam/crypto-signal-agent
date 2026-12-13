@@ -38,7 +38,15 @@ const market = { fetchAllPrices, fetchTickerStats, fetchKlines, calculateIndicat
 const app = createApp({ db, market, bot, botError, distDir: resolve(__dirname, "../dist") });
 startTraderJobs(db, { fetchKlines, fetchAllPrices });
 
-app.listen(PORT, () => {
+// Express 5 calls this callback with an error if the port cannot be opened.
+// Without this check a second copy of the server would carry on and start a second bot.
+app.listen(PORT, err => {
+  if (err) {
+    console.error(err.code === "EADDRINUSE"
+      ? `\n  ✗ Port ${PORT} is already in use: the CryptoAgent server is already running. This copy is exiting.\n    (For the dev UI only, run: npm run client)`
+      : `\n  ✗ Could not start the server: ${err.message}`);
+    process.exit(1);
+  }
   console.log(`\n  🚀 CryptoAgent server running on http://localhost:${PORT}`);
   // Resumes a bot that was running before a restart. BOT_AUTOSTART=false always keeps it stopped.
   if (bot && process.env.BOT_AUTOSTART !== "false" && (bot.config.autostart || bot.state.running)) {

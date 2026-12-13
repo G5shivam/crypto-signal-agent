@@ -101,3 +101,32 @@ test("bot: each mode has its own state file, and the model sets the coin list an
   assert.match(c.stateFile, /bot-state(-paper)?\.json$/);
   assert.notEqual(loadBotConfig({ BOT_MODE: "paper" }).stateFile, loadBotConfig({ BOT_MODE: "testnet" }).stateFile);
 });
+
+test("bot: a second process cannot run a bot on the same state file; a dead owner's lock is taken over", async () => {
+  const { spawnSync } = await import("child_process");
+  const { existsSync, readFileSync } = await import("fs");
+  const env = { BOT_MODE: "paper", BOT_STATE_FILE: join(dir, "locked-state.json") };
+  const lock = `${env.BOT_STATE_FILE}.lock`;
+  const bot = new TradingBot(loadBotConfig(env), env);
+
+  // A live process (our parent) holds the lock: refuse
+  writeFileSync(lock, JSON.stringify({ pid: process.ppid }));
+  assert.throws(() => bot.acquireLock(), /Another bot process .* is already running/);
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).pid, process.ppid, "the owner's lock is left alone");
+
+  // The owner has died: take the lock over
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  writeFileSync(lock, JSON.stringify({ pid: dead }));
+  bot.acquireLock();
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).pid, process.pid);
+  bot.acquireLock(); // asking again while we hold it is fine
+
+  bot.stop();
+  assert.equal(existsSync(lock), false, "stopping the bot releases the lock");
+
+  // Garbage in the lock file counts as stale
+  writeFileSync(lock, "not json");
+  bot.acquireLock();
+  bot.releaseLock();
+  assert.equal(existsSync(lock), false);
+});

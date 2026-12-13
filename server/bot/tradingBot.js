@@ -10,7 +10,7 @@
 // Spot only: a SELL signal closes an open long, it never opens a short.
 // ═══════════════════════════════════════════════════════════════
 
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from "fs";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, unlinkSync } from "fs";
 import { dirname, resolve } from "path";
 import { analyzeSymbol } from "../analysis.js";
 import { PaperBroker, BinanceBroker } from "./brokers.js";
@@ -96,6 +96,16 @@ export function loadBotConfig(env = process.env) {
   return config;
 }
 
+/** Is a process with this id still running? */
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0); // signal 0 only checks, it does not kill
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
 function emptyState() {
   return { running: false, positions: {}, trades: [], events: [], cooldowns: {}, daily: null, halt: null, lastScanAt: 0 };
 }
@@ -148,8 +158,51 @@ export class TradingBot {
 
   // ─── Lifecycle ───
 
+  /**
+   * Only one process may run a bot on a state file. A second one would place
+   * every order twice and the two would overwrite each other's records.
+   * The lock is a file holding the owner's process id; a lock whose process
+   * has died is taken over.
+   */
+  acquireLock() {
+    const file = `${this.config.stateFile}.lock`;
+    mkdirSync(dirname(file), { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        writeFileSync(file, JSON.stringify({ pid: process.pid, since: new Date().toISOString() }), { flag: "wx" }); // fails if it exists
+        this.lockFile = file;
+        return;
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+      }
+      let owner = null;
+      try { owner = JSON.parse(readFileSync(file, "utf8")).pid; } catch { /* unreadable lock: treat as stale */ }
+      if (owner === process.pid) { this.lockFile = file; return; }
+      if (owner && processAlive(owner)) {
+        throw new Error(`Another bot process (pid ${owner}) is already running on ${this.config.stateFile}. Stop that one first.`);
+      }
+      try { unlinkSync(file); } catch { /* someone else removed it */ }
+    }
+    throw new Error(`Could not lock ${this.config.stateFile}`);
+  }
+
+  releaseLock() {
+    if (!this.lockFile) return;
+    try {
+      if (JSON.parse(readFileSync(this.lockFile, "utf8")).pid === process.pid) unlinkSync(this.lockFile);
+    } catch { /* already gone */ }
+    this.lockFile = null;
+  }
+
   async start() {
     if (this.timer) return;
+    this.acquireLock();
+    if (!this.exitHook) {
+      this.exitHook = () => this.releaseLock();
+      process.once("exit", this.exitHook);
+    }
+    // Another process may have traded on this file since this one loaded it
+    if (!this.broker) this.state = this.loadState();
     if (!this.broker) {
       this.broker = this.config.mode === "paper"
         ? new PaperBroker({ startingBalance: this.config.paperBalance, state: this.state })
@@ -174,6 +227,7 @@ export class TradingBot {
     this.state.running = false;
     this.log("STOP", keepPositionsNote ? `${reason}. Open positions are kept and will be managed when restarted.` : reason);
     this.saveState();
+    this.releaseLock();
   }
 
   /** Emergency: stop the bot and market-sell every open position. */

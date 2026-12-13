@@ -5,7 +5,7 @@
 // nothing in that period could have influenced the model. This report has
 // two halves:
 //
-//   1. Replay. For each model in models/trend-v*.json, what a bot that was
+//   1. Replay. For each trained model in models/ (trend, short, range), what a bot that was
 //      online for every candle would have done since the start date, using
 //      the same simulator, costs and portfolio rules as the backtest. It is
 //      rebuilt from candles each time, so laptop sleep or a server restart
@@ -31,10 +31,14 @@ export const TARGETS = { expectancyR: 0.15, profitFactor: 1.4, maxDrawdownPct: 1
 const D1 = 86_400_000;
 const readJson = file => JSON.parse(readFileSync(file, "utf8"));
 
-/** Trained models on disk, oldest version first. */
+const MODEL_FILE = /^(trend|short|range)-v(\d+)\.json$/;
+const KIND_ORDER = ["trend", "short", "range"];
+
+/** Trained models on disk: trend versions oldest first, then the candidate strategies. */
 export function listModels(dir = "models") {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter(f => /^trend-v\d+\.json$/.test(f)).sort((a, b) => parseInt(a.slice(7)) - parseInt(b.slice(7))).map(f => join(dir, f));
+  const key = f => { const [, kind, v] = f.match(MODEL_FILE); return KIND_ORDER.indexOf(kind) * 1000 + Number(v); };
+  return readdirSync(dir).filter(f => MODEL_FILE.test(f)).sort((a, b) => key(a) - key(b)).map(f => join(dir, f));
 }
 
 /** Plain-language reading of a set of closed trades against the targets. */
@@ -66,12 +70,15 @@ function maxDrawdown(curve) {
  * @param {number} [opts.since]         start of the paper period; defaults to when the active model was trained
  * @param {number} [opts.end]
  * @param {Function} [opts.loadHistory] injectable for tests
+ * @param {Function} [opts.loadFunding] injectable for tests (short models)
  * @param {string} [opts.stateFile]     the paper bot's state file
  */
-export async function paperReport({ env = process.env, modelFiles = listModels(), activeFile, since, end = Date.now(), loadHistory, stateFile, onProgress = () => {} } = {}) {
+export async function paperReport({ env = process.env, modelFiles = listModels(), activeFile, since, end = Date.now(), loadHistory, loadFunding, stateFile, onProgress = () => {} } = {}) {
   if (!modelFiles.length) throw new Error("No trained models found in models/. Run `npm run train` first.");
   const files = modelFiles.map(f => resolve(f));
-  const active = resolve(activeFile || env.TREND_MODEL_FILE || modelFiles.at(-1));
+  // The bot runs a trend model: the newest one unless TREND_MODEL_FILE says otherwise
+  const newestTrend = modelFiles.filter(f => /trend-v\d+\.json$/.test(f)).at(-1);
+  const active = resolve(activeFile || env.TREND_MODEL_FILE || newestTrend || modelFiles.at(-1));
   const models = files.map(file => ({ file, model: readJson(file) }));
   const activeModel = models.find(m => m.file === active)?.model ?? models.at(-1).model;
   const start = since ?? Date.parse(activeModel.trainedAt);
@@ -82,14 +89,17 @@ export async function paperReport({ env = process.env, modelFiles = listModels()
   const replays = [];
   for (const { file, model } of models) {
     onProgress(`Replaying ${model.name}...`);
-    const r = await runTrendBacktest({ from: start, end, env: simEnv, model, ...(loadHistory ? { loadHistory } : {}) });
+    // A model only counts from the moment it was frozen (unless a start date was asked for explicitly)
+    const frozenAt = Date.parse(model.trainedAt);
+    const from = since === undefined && Number.isFinite(frozenAt) ? Math.max(start, Math.min(frozenAt, end - 1)) : start;
+    const r = await runTrendBacktest({ from, end, env: simEnv, model, ...(loadHistory ? { loadHistory } : {}), ...(loadFunding ? { loadFunding } : {}) });
     // Trades the simulator force-closed at "now" are really still open
     const closed = r.trades.filter(t => t.exitReason !== "END_OF_PERIOD");
     const open = r.trades.filter(t => t.exitReason === "END_OF_PERIOD");
     const stats = tradeStats(closed);
     const dd = maxDrawdown(r.equityCurve);
     replays.push({
-      model: model.name, active: file === active || model === activeModel,
+      model: model.name, strategy: model.strategy || "trend", since: new Date(from).toISOString(), active: file === active || model === activeModel,
       backtest: { testExpectancyR: model.metrics?.test?.expectancyR ?? null, testProfitFactor: model.metrics?.test?.profitFactor ?? null, pass: model.metrics?.pass ?? null },
       riskPerTradePct: r.settings.riskPerTradePct, coins: r.settings.symbols.length,
       closedTrades: stats.trades, winRatePct: stats.winRatePct, expectancyR: stats.expectancyR, profitFactor: stats.profitFactor,

@@ -11,6 +11,7 @@
     "test": "node --test",
     "backtest": "node server/backtest/cli.js",
     "train": "node server/research/train.js",
+    "train:candidates": "node server/research/trainCandidates.js",
     "paper": "node server/cli/paper.js",
     "user:add": "node server/cli/user.js"
   },

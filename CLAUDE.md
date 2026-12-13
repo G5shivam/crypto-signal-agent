@@ -5,7 +5,7 @@ Crypto trading-signal app + spot trading bot. Node 22 ESM, Express 5 API (`serve
 ## Commands
 - `npm run dev`: API on :3001 + Vite (proxies `/api` → :3001)
 - `npm test`: `node --test` (tests in `test/*.test.js`). CI runs it before deploying.
-- `npm run backtest -- [--strategy trend|legacy] [--days 365] [--symbols ...] [--timeframe 1H]`: writes `data/backtests/*-<strategy>.json`. `--strategy` defaults to `BOT_STRATEGY` (trend).
+- `npm run backtest -- [--strategy trend|legacy] [--model models/short-v1.json] [--days 365] [--symbols ...] [--timeframe 1H]`: writes `data/backtests/*-<strategy>.json`. `--strategy` defaults to `BOT_STRATEGY` (trend).
   - trend uses `server/backtest/trendBacktest.js`, which wraps `research/simulate.js` and the saved model, on 4H across the model's universe for each year. It flags windows that start before the model's test split as in-sample.
   - legacy uses `backtest.js`, which drives the real `TradingBot`.
   - Over the full out-of-sample period (`--days` reaching back to 2025-01-01) trend reproduces the training report exactly.
@@ -15,7 +15,11 @@ Crypto trading-signal app + spot trading bot. Node 22 ESM, Express 5 API (`serve
   - Validation (2023-07 → 2025-01) chooses the model threshold.
   - The test (2025-01 → today) runs once.
   - Never tune anything against the test results.
-- `npm run paper [-- --since 2026-12-13]`: paper-trading scoreboard (`server/bot/paperReport.js`). It replays every `models/trend-v*.json` from the active model's `trainedAt` date and shows the live paper bot's trades next to it. A verdict needs 30 closed trades. Also served at `GET /api/bot/paper` (cached 10 min) and shown on the Bot page.
+- `npm run train:candidates [-- short|range]`: trains the candidate strategies with the same train/validation/test discipline and writes `models/short-v1.json`, `models/range-v1.json` and their reports.
+  - `short` (`server/strategy/shortStrategy.js`): shorts 4H breakdowns in a daily downtrend, as 1× futures. Real funding rates come from `server/research/funding.js`, and a coin can only be shorted once its perpetual existed.
+  - `range` (`server/strategy/rangeStrategy.js`): buys dips below the lower Bollinger band when ADX is low and exits at the 20-candle average. Spot, long only.
+  - Candidates are research and scoreboard only. The live bot does not execute them.
+- `npm run paper [-- --since 2026-12-13]`: paper-trading scoreboard (`server/bot/paperReport.js`). It replays every trained model in `models/` (`trend-v*`, `short-v*`, `range-v*`), each from its own `trainedAt` date and no earlier than the active trend model's, and shows the live paper bot's trades next to them. A verdict needs 30 closed trades. Also served at `GET /api/bot/paper` (cached 10 min) and shown on the Bot page.
 - `npm run build`: builds `dist/`, which Express serves in production
 - `npm run user:add -- --email x@y.z --role admin|trader|viewer [--reset]`: create or reset a user (prompts for the password)
 
@@ -34,6 +38,8 @@ Crypto trading-signal app + spot trading bot. Node 22 ESM, Express 5 API (`serve
   - With trend, the coin list, `BOT_RISK_PER_TRADE` and `BOT_MAX_OPEN_POSITIONS` default to the model's values (v3: 20 coins, 0.5%, 4).
   - The bot skips a trend entry if the signal candle closed more than `BOT_ENTRY_MAX_DELAY_MIN` (30) minutes ago, because the backtest assumes a fill right after the close.
   - Each mode has its own state file: `data/bot-state-<mode>.json`, unless `BOT_STATE_FILE` is set.
+  - Only one process may run a bot on a state file: `start()` takes `<stateFile>.lock` (owner pid; a dead owner's lock is taken over). `server/index.js` exits if its port is in use, because Express 5 passes listen errors to the callback and the old code went on to start a second bot.
+  - `simulate.js` runs trend by default; `opts.strategy` plugs in another strategy (`{defaults, entryAction, evaluate, open, step, r?}`), and positions with `side: -1` are shorts with funding booked via `opts.funding`.
   - `simulate.js` supports optional exits: `partialAtR`, `timeStopBars`, `btcStrict`. All are off; they were tested and rejected for v2 and v3.
 - Frontend:
   - `src/main.jsx` is the shell: auth state, hash routes `#/trade|journal|alerts|bot|users|settings`, and alert polling with toasts.
@@ -50,6 +56,9 @@ Crypto trading-signal app + spot trading bot. Node 22 ESM, Express 5 API (`serve
   - v3 test (no-hindsight universe): 64 trades, 0.11R, PF 1.11, Sharpe 0.17, max DD 9.6%, at 0.5% risk.
   - v2 test: 0.22R, PF 1.26. v1 test: 0.11R, PF 1.13. Both are flattered by their 10 hand-picked coins: in training those coins made 2.60R per trade, and all other coins made 0.11R.
   - The win-probability model has no skill (validation AUC 0.42–0.48), so the model filter is off.
+  - Candidates trained 2026-12-13, both fail and neither should be tuned further on the same test data:
+    - `short-v1`: train 0.09R / PF 1.25, validation -0.18R, test 193 trades, 0.02R, PF 1.01, max DD 18.5%. Break-even in a market that fell 48%.
+    - `range-v1`: every one of its 48 variants lost money in training. Test -0.18R, PF 0.61, -12%.
   - Paper trading of v3 started 2026-12-13 (`.env` has `BOT_MODE=paper`). Judge it with `npm run paper`, not with more backtests.
 
 ## Deploy

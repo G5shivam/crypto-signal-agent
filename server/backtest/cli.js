@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Usage: npm run backtest -- [--strategy trend|legacy] [--symbols BTCUSDT,ETHUSDT] [--timeframe 1H] [--days 365]
+// Usage: npm run backtest -- [--strategy trend|legacy] [--model models/short-v1.json] [--symbols BTCUSDT,ETHUSDT] [--timeframe 1H] [--days 365]
+// --model tests any trained model file (trend, short or range) with its own rules.
 // --strategy defaults to BOT_STRATEGY (default trend), so it tests what the bot actually trades.
 //   trend : trend strategy + trained model (v3) on 4H. Symbols default to the model's universe; --timeframe is ignored.
 //           Compare an older model with TREND_MODEL_FILE=models/trend-v2.json npm run backtest
@@ -10,6 +11,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
 import { resolve } from "path";
 import { runBacktest, verdict } from "./backtest.js";
 import { runTrendBacktest } from "./trendBacktest.js";
+import { loadTrendModel } from "../strategy/model.js";
 
 // Load .env the same way the server does
 if (existsSync(".env")) {
@@ -25,7 +27,7 @@ const args = Object.fromEntries(
     return [k, v.join(" ")];
   }),
 );
-const strategy = (args.strategy || process.env.BOT_STRATEGY || "trend").toLowerCase();
+const strategy = (args.strategy || (args.model ? "trend" : process.env.BOT_STRATEGY) || "trend").toLowerCase();
 if (!["trend", "legacy"].includes(strategy)) {
   console.error(`--strategy must be trend or legacy (got "${strategy}")`);
   process.exit(1);
@@ -47,14 +49,21 @@ const started = Date.now();
 const onProgress = m => console.log(m);
 
 const result = strategy === "trend"
-  ? await runTrendBacktest({ symbols, days, env, onProgress })
+  ? await runTrendBacktest({ symbols, days, env, onProgress, ...(args.model ? { model: loadTrendModel(args.model) } : {}) })
   : await runBacktest({ symbols, timeframe, days, env, onProgress });
 const s = result.summary;
 const v = verdict(result);
 const cfg = result.settings;
 
+// One-line summary of a model's rules, by strategy kind
+function describe({ strategy: kind, params: q }) {
+  if (kind === "short") return `SHORT on a ${q.breakoutLookback}-candle breakdown (1× futures, real funding), stop ${q.stopAtr} ATR, trailing ${q.trailAtr} ATR`;
+  if (kind === "range") return `buy dips below the ${q.bandSd}-sd band with RSI ≤ ${q.rsiMax}${q.adxMax < 100 ? ` and ADX ≤ ${q.adxMax}` : ""}, exit at the 20-candle average, stop ${q.stopAtr} ATR, daily filter ${q.regime === "up" ? "on" : "off"}`;
+  return `${q.breakoutLookback}-candle breakout, stop ${q.stopAtr} ATR, trailing ${q.trailAtr} ATR`;
+}
+
 const settingsText = strategy === "trend"
-  ? `Strategy: ${cfg.model} (trained ${cfg.trainedAt?.slice(0, 10)}): ${cfg.params.breakoutLookback}-candle breakout, stop ${cfg.params.stopAtr} ATR, trailing ${cfg.params.trailAtr} ATR,
+  ? `Strategy: ${cfg.model} (trained ${cfg.trainedAt?.slice(0, 10)}): ${describe(cfg)},
           model filter ${cfg.modelFilter === null ? "off" : `prob ≥ ${cfg.modelFilter}`}, max ${cfg.maxOpenPositions} positions,
           risk ${cfg.riskPerTradePct}%/trade${cfg.modelRiskPct != null && cfg.modelRiskPct !== cfg.riskPerTradePct ? ` (⚠ the model was tested at ${cfg.modelRiskPct}%, set by BOT_RISK_PER_TRADE)` : ""}, fees ${cfg.feePct}% + slippage ${cfg.slippagePct}% per fill
 Data:     ${cfg.outOfSample
@@ -93,6 +102,6 @@ console.log(`\nVERDICT: ${v.pass ? "✅ PASSES the PRD thresholds — next step 
 for (const r of v.reasons) console.log(`  • ${r}`);
 
 mkdirSync("data/backtests", { recursive: true });
-const out = resolve(`data/backtests/${new Date().toISOString().replace(/[:.]/g, "-")}-${strategy}.json`);
+const out = resolve(`data/backtests/${new Date().toISOString().replace(/[:.]/g, "-")}-${cfg.model || strategy}.json`);
 writeFileSync(out, JSON.stringify({ ...result, verdict: v }, null, 2));
 console.log(`\nFull results: ${out}  (${((Date.now() - started) / 1000).toFixed(1)}s)`);
